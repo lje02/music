@@ -29,6 +29,8 @@ interface ValidatedStreamToken {
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 const STREAM_TOKEN_TTL_MS = 2 * 60 * 60 * 1000;
 const MAX_SESSIONS = 200;
+// 全局会话表已满时，仅允许回收「闲置超过该时长」的会话；活跃会话永不被挤掉
+const IDLE_EVICT_MS = 30 * 60 * 1000;
 const MAX_SESSIONS_PER_IP = 5;
 const sessions = new Map<string, WebDavSession>();
 const STREAM_TOKEN_SECRET = crypto.randomBytes(32);
@@ -214,7 +216,17 @@ function ensureSessionCapacity(clientIp: string): void {
   }
 
   if (sessions.size >= MAX_SESSIONS) {
-    throw new SessionCapacityError('服务当前 WebDAV 会话已达上限，请稍后再试');
+    const now = Date.now();
+    const idleSessions = Array.from(sessions.values())
+      .filter((s) => now - s.lastUsedAt > IDLE_EVICT_MS)
+      .sort((a, b) => a.lastUsedAt - b.lastUsedAt);
+    const toRemove = sessions.size - MAX_SESSIONS + 1;
+    if (idleSessions.length < toRemove) {
+      throw new SessionCapacityError('服务当前 WebDAV 会话已达上限，请稍后再试');
+    }
+    for (let i = 0; i < toRemove; i++) {
+      sessions.delete(idleSessions[i].id);
+    }
   }
 }
 
