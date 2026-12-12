@@ -2042,6 +2042,7 @@ fun PlaybackSettingsModalSheet(
     onBoostDbChange: (Int) -> Unit,
     onReplayGainChange: (Boolean) -> Unit,
     onFilterShortLocalAudioChange: (Boolean) -> Unit,
+    onPauseAutoExitMinutesChange: (Int) -> Unit,
     onSetSleepTimer: (Int?) -> Unit,
     onThemePreferenceChange: (ThemePreference) -> Unit,
     onGlassOpacityChange: (Float) -> Unit,
@@ -2207,7 +2208,11 @@ fun PlaybackSettingsModalSheet(
             )
 
             // Background & Screen-off Playback Protection
-            BackgroundPlaybackProtectionCard()
+            BackgroundPlaybackProtectionCard(
+                pauseAutoExitMinutes = state.pauseAutoExitMinutes,
+                pauseExitSecondsLeft = state.pauseExitSecondsLeft,
+                onPauseAutoExitMinutesChange = onPauseAutoExitMinutesChange,
+            )
 
             // Theme Mode & Layered Glass Transparency Control
             GlassCard(cornerRadius = 18.dp, modifier = Modifier.fillMaxWidth()) {
@@ -2575,8 +2580,13 @@ fun PlaybackSettingsModalSheet(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun BackgroundPlaybackProtectionCard() {
+private fun BackgroundPlaybackProtectionCard(
+    pauseAutoExitMinutes: Int,
+    pauseExitSecondsLeft: Int?,
+    onPauseAutoExitMinutesChange: (Int) -> Unit,
+) {
     val glass = LocalGlassPalette.current
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -2679,6 +2689,48 @@ private fun BackgroundPlaybackProtectionCard() {
                     modifier = if (ignoringBatteryOpt) Modifier.fillMaxWidth() else Modifier,
                 ) {
                     Text(if (ignoringBatteryOpt) "前往系统应用详情" else "应用详情", fontSize = 12.sp)
+                }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+            HorizontalDivider(color = glass.divider)
+            Spacer(modifier = Modifier.height(12.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("暂停超时自动退出后台", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = glass.textPrimary)
+                Text(
+                    text = when {
+                        pauseExitSecondsLeft != null -> "${formatDurationSeconds(pauseExitSecondsLeft)} 后退出"
+                        pauseAutoExitMinutes <= 0 -> "已关闭"
+                        else -> "暂停 ${pauseAutoExitMinutes} 分钟后"
+                    },
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 11.sp,
+                    color = if (pauseExitSecondsLeft != null || pauseAutoExitMinutes > 0) AccentCrimson else glass.textSecondary,
+                )
+            }
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = "暂停播放超过设定时间未恢复时，自动清除通知栏控件并完全退出后台播放服务以节省电量。",
+                fontSize = 11.sp,
+                color = glass.textSecondary,
+                lineHeight = 16.sp,
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf(0, 3, 5, 10, 30).forEach { mins ->
+                    val selected = pauseAutoExitMinutes == mins
+                    FilterChip(
+                        selected = selected,
+                        onClick = { onPauseAutoExitMinutesChange(mins) },
+                        label = { Text(if (mins == 0) "关闭" else "${mins}分钟", fontSize = 12.sp) },
+                        colors = glassFilterChipColors(),
+                        border = glassFilterChipBorder(selected),
+                    )
                 }
             }
         }

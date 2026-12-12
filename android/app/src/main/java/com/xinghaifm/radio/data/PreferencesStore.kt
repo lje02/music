@@ -184,6 +184,13 @@ class PreferencesStore(context: Context) {
         prefs.edit().putLong(KEY_MEDIA_CACHE_MAX_BYTES, PlaybackCacheManager.normalizeMaxBytes(maxBytes)).apply()
     }
 
+    fun loadPauseAutoExitMinutes(): Int =
+        prefs.getInt(KEY_PAUSE_AUTO_EXIT_MINUTES, DEFAULT_PAUSE_AUTO_EXIT_MINUTES).coerceIn(0, 240)
+
+    fun savePauseAutoExitMinutes(minutes: Int) {
+        prefs.edit().putInt(KEY_PAUSE_AUTO_EXIT_MINUTES, minutes.coerceIn(0, 240)).apply()
+    }
+
     fun saveResumeSnapshot(snapshot: PlaybackResumeSnapshot) {
         val obj = JSONObject().apply {
             put("sourceMode", snapshot.sourceMode.name)
@@ -443,5 +450,7 @@ class PreferencesStore(context: Context) {
         private const val KEY_LAST_TV_CHANNEL = "last_tv_channel_id"
         private const val KEY_CUSTOM_TV_CHANNELS = "custom_tv_channels"
         private const val KEY_TV_SUBSCRIPTIONS = "tv_m3u_subscriptions"
+        private const val KEY_PAUSE_AUTO_EXIT_MINUTES = "pause_auto_exit_minutes"
+        const val DEFAULT_PAUSE_AUTO_EXIT_MINUTES = 10
     }
 }

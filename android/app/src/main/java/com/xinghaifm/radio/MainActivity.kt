@@ -416,6 +416,7 @@ private fun XinghaiMainScaffold(
                 onBoostDbChange = viewModel::setBoostDb,
                 onReplayGainChange = viewModel::setReplayGainEnabled,
                 onFilterShortLocalAudioChange = viewModel::setFilterShortLocalAudio,
+                onPauseAutoExitMinutesChange = viewModel::setPauseAutoExitMinutes,
                 onSetSleepTimer = viewModel::setSleepTimer,
                 onThemePreferenceChange = viewModel::setThemePreference,
                 onGlassOpacityChange = viewModel::setGlassOpacity,

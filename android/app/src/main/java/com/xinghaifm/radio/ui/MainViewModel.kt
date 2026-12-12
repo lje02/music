@@ -109,6 +109,8 @@ data class RadioUiState(
     val trackDurationMs: Long = 0L,
     val sleepSecondsLeft: Int? = null,
     val activeSleepMinutes: Int? = null,
+    val pauseAutoExitMinutes: Int = PreferencesStore.DEFAULT_PAUSE_AUTO_EXIT_MINUTES,
+    val pauseExitSecondsLeft: Int? = null,
     val volume: Float = 0.9f,
     val isMuted: Boolean = false,
     val favorites: List<String> = emptyList(),
@@ -357,6 +359,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             boostDb = prefs.loadBoostDb(),
             themePreference = prefs.loadThemePreference(),
             glassOpacity = prefs.loadGlassOpacity(),
+            pauseAutoExitMinutes = prefs.loadPauseAutoExitMinutes(),
             librarySubTab = prefs.loadLibrarySubTab(),
             localGroupBy = prefs.loadLocalGroupBy(),
             localSortOrder = prefs.loadLocalSortOrder(),
@@ -503,6 +506,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         PlaybackBridge.isMuted = _uiState.value.isMuted
         PlaybackBridge.replayGainEnabled = _uiState.value.replayGainEnabled
         PlaybackBridge.isTrackQueueActive = _uiState.value.sourceMode.isTrackMode
+        PlaybackBridge.pauseAutoExitMinutes = _uiState.value.pauseAutoExitMinutes
         PlaybackBridge.onNextRequested = { playNext() }
         PlaybackBridge.onPreviousRequested = { playPrev() }
 
@@ -554,6 +558,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         activeSleepMinutes = sleep.activeSleepMinutes,
                     )
                 }
+            }
+        }
+
+        viewModelScope.launch {
+            PlaybackBridge.pauseExitSecondsLeft.collect { secondsLeft ->
+                _uiState.update { it.copy(pauseExitSecondsLeft = secondsLeft) }
             }
         }
 
@@ -723,6 +733,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     controller.addListener(playerListener)
                     applyVolumeToController()
                     syncDspToService()
+                    syncPauseAutoExitToService()
                     pendingSleepMinutes?.let { mins ->
                         pendingSleepMinutes = null
                         sendSleepTimerCommand(mins)
@@ -1773,6 +1784,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         pendingSleepMinutes = null
         sendSleepTimerCommand(normalized ?: 0)
+    }
+
+    fun setPauseAutoExitMinutes(minutes: Int) {
+        val clamped = minutes.coerceIn(0, 240)
+        prefs.savePauseAutoExitMinutes(clamped)
+        PlaybackBridge.pauseAutoExitMinutes = clamped
+        _uiState.update {
+            it.copy(
+                pauseAutoExitMinutes = clamped,
+                pauseExitSecondsLeft = if (clamped <= 0) null else it.pauseExitSecondsLeft,
+            )
+        }
+        syncPauseAutoExitToService()
+    }
+
+    private fun syncPauseAutoExitToService() {
+        val args = Bundle().apply {
+            putInt(RadioPlaybackService.EXTRA_PAUSE_EXIT_MINUTES, _uiState.value.pauseAutoExitMinutes)
+        }
+        activeController()?.sendCustomCommand(
+            SessionCommand(RadioPlaybackService.CMD_UPDATE_PAUSE_EXIT, Bundle.EMPTY),
+            args
+        )
     }
 
     fun toggleFavorite(stationId: String) {

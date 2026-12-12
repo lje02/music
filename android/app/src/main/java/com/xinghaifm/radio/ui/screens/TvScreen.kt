@@ -437,7 +437,7 @@ fun TvTabScreen(
 
         if (!importExpanded && importNotice != null) {
             item {
-                GlassCard(shape = RoundedCornerShape(16.dp)) {
+                GlassCard(cornerRadius = 16.dp) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -723,7 +723,7 @@ fun TvTabScreen(
 
         // Video Player Theater Card (only bind inline TextureView when not fullscreen)
         item {
-            GlassCard(shape = RoundedCornerShape(24.dp)) {
+            GlassCard(cornerRadius = 24.dp) {
                 Column {
                     if (!isFullscreen) {
                         Box(
@@ -848,7 +848,7 @@ fun TvTabScreen(
         // Search + Category Filter Row
         item {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                GlassInsetPanel(shape = RoundedCornerShape(16.dp)) {
+                GlassInsetPanel(cornerRadius = 16.dp) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -950,7 +950,7 @@ fun TvTabScreen(
                             listState.animateScrollToItem(playerIndex)
                         }
                     },
-                    shape = RoundedCornerShape(20.dp),
+                    cornerRadius = 20.dp,
                 ) {
                     Row(
                         modifier = Modifier
@@ -1209,7 +1209,7 @@ private fun TvSubscriptionRow(
     onDelete: () -> Unit,
 ) {
     val glass = LocalGlassPalette.current
-    GlassInsetPanel(shape = RoundedCornerShape(16.dp)) {
+    GlassInsetPanel(cornerRadius = 16.dp) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
