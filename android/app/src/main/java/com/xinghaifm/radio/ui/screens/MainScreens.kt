@@ -60,6 +60,7 @@ import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.Warning
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -72,6 +73,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -937,6 +939,31 @@ fun LibraryTabScreen(
     var saveCredentials by rememberSaveable { mutableStateOf(true) }
     var autoConnectOnLaunch by rememberSaveable { mutableStateOf(true) }
     var allowCleartextHttp by rememberSaveable { mutableStateOf(false) }
+    var pendingCleartextProfile by remember { mutableStateOf<SavedWebDavProfile?>(null) }
+
+    pendingCleartextProfile?.let { target ->
+        AlertDialog(
+            onDismissRequest = { pendingCleartextProfile = null },
+            title = { Text("使用 HTTP 明文连接？") },
+            text = {
+                Text(
+                    "「${target.name}」使用 http:// 协议，账号密码与音频流量将以明文传输，存在被窃听的风险。" +
+                        "仅建议在可信局域网内使用。允许后将记住该选择，之后可直接连接并支持启动时自动连接。"
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingCleartextProfile = null
+                        onConnectSavedProfile(target.copy(allowCleartextHttp = true))
+                    },
+                ) { Text("允许并连接") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingCleartextProfile = null }) { Text("取消") }
+            },
+        )
+    }
 
     LaunchedEffect(state.webdavSavedUrl, state.webdavSavedPath, state.webdavSavedUser) {
         if (state.webdavSavedUrl.isNotBlank() && state.webdavSavedUrl != serverUrl) {
@@ -1646,7 +1673,13 @@ fun LibraryTabScreen(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .clickable(enabled = !state.webdavLoading) {
-                                                onConnectSavedProfile(profile)
+                                                if (profile.serverUrl.trim().startsWith("http://", ignoreCase = true) &&
+                                                    !profile.allowCleartextHttp
+                                                ) {
+                                                    pendingCleartextProfile = profile
+                                                } else {
+                                                    onConnectSavedProfile(profile)
+                                                }
                                             },
                                     ) {
                                         Row(
