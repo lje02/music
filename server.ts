@@ -1,22 +1,35 @@
+import compression from 'compression';
 import crypto from 'crypto';
 import express from 'express';
 import http from 'http';
+import net from 'net';
 import path from 'path';
 import { Readable } from 'stream';
 import { fileURLToPath } from 'url';
 import {
+  fetchWithPinnedSsrf,
+  getClientIp,
   handleWebDavConnect,
   handleWebDavDisconnect,
   handleWebDavList,
   handleWebDavStream,
-  validateSafeRemoteUrl,
+  handleWebDavStreamToken,
+  isPrivateIpAddress,
+  PayloadTooLargeError,
+  readResponseTextWithLimit,
 } from './server/webdav.ts';
 import { CURATED_STATIONS } from './src/data/stationSeeds.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const PORT = Number(process.env.PORT) || (process.env.NODE_ENV === 'production' ? 8000 : 3000);
+const isTsxRuntime = process.execArgv.some((arg) => arg.includes('tsx'));
+const isDevMode =
+  process.env.NODE_ENV === 'development' ||
+  (process.env.NODE_ENV !== 'production' &&
+    (isTsxRuntime || process.env.npm_lifecycle_event === 'dev'));
+
+const PORT = Number(process.env.PORT) || (isDevMode ? 3000 : 8000);
 
 function normalizeHttpOrigin(raw?: string): string | null {
   if (!raw) return null;
@@ -42,6 +55,79 @@ const RELAY_ALLOWED_ORIGINS = new Set(
 );
 const HLS_SIGNING_KEY = crypto.randomBytes(32);
 
+function createRateLimiter(options: {
+  windowMs: number;
+  max: number;
+  message: string;
+}): express.RequestHandler {
+  const hits = new Map<string, { count: number; resetAt: number }>();
+  const cleanupTimer = setInterval(() => {
+    const now = Date.now();
+    for (const [key, entry] of hits.entries()) {
+      if (now >= entry.resetAt) {
+        hits.delete(key);
+      }
+    }
+  }, Math.max(30_000, options.windowMs));
+  cleanupTimer.unref();
+
+  return (req, res, next) => {
+    if (req.method === 'OPTIONS') {
+      next();
+      return;
+    }
+    const ip = getClientIp(req);
+    const now = Date.now();
+    let bucket = hits.get(ip);
+    if (!bucket || now >= bucket.resetAt) {
+      bucket = { count: 0, resetAt: now + options.windowMs };
+      hits.set(ip, bucket);
+    }
+    bucket.count += 1;
+    if (bucket.count > options.max) {
+      const retryAfterSec = Math.max(1, Math.ceil((bucket.resetAt - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSec));
+      res.status(429).json({ error: options.message });
+      return;
+    }
+    next();
+  };
+}
+
+function limitConcurrentConnections(maxConcurrent: number, message: string): express.RequestHandler {
+  const activeCounts = new Map<string, number>();
+
+  return (req, res, next) => {
+    if (req.method === 'OPTIONS') {
+      next();
+      return;
+    }
+    const ip = getClientIp(req);
+    const current = activeCounts.get(ip) || 0;
+    if (current >= maxConcurrent) {
+      res.status(429).json({ error: message });
+      return;
+    }
+
+    activeCounts.set(ip, current + 1);
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      const latest = activeCounts.get(ip) || 0;
+      if (latest <= 1) {
+        activeCounts.delete(ip);
+      } else {
+        activeCounts.set(ip, latest - 1);
+      }
+    };
+
+    res.on('close', release);
+    res.on('finish', release);
+    next();
+  };
+}
+
 function signHlsTarget(stationId: string, targetUrl: string): string {
   return crypto
     .createHmac('sha256', HLS_SIGNING_KEY)
@@ -56,6 +142,29 @@ function verifyHlsSignature(stationId: string, targetUrl: string, sig: string): 
   const a = Buffer.from(expected, 'utf8');
   const b = Buffer.from(sig, 'utf8');
   return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+function isSafePublicUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (
+      !host ||
+      host === 'localhost' ||
+      host.endsWith('.localhost') ||
+      host.endsWith('.local') ||
+      host.endsWith('.internal')
+    ) {
+      return false;
+    }
+    if (net.isIP(host)) {
+      return !isPrivateIpAddress(host);
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function buildProxiedHlsPath(stationId: string, rawRef: string, baseUrl: string): string | null {
@@ -78,20 +187,53 @@ function buildProxiedHlsPath(stationId: string, rawRef: string, baseUrl: string)
 }
 
 function rewriteHlsPlaylist(manifestText: string, stationId: string, baseUrl: string): string {
-  return manifestText
-    .split(/\r?\n/)
-    .map((line) => {
-      const trimmed = line.trim();
-      if (!trimmed) return line;
-      if (trimmed.startsWith('#')) {
-        return line.replace(/URI="([^"]+)"/gi, (fullMatch, ref: string) => {
-          const proxied = buildProxiedHlsPath(stationId, ref, baseUrl);
-          return proxied ? `URI="${proxied}"` : fullMatch;
-        });
+  const lines = manifestText.split(/\r?\n/);
+  const output: string[] = [];
+  let skipNextUriLine = false;
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) {
+      output.push(line);
+      continue;
+    }
+    if (trimmed.startsWith('#')) {
+      skipNextUriLine = false;
+      let blockedTagUri = false;
+      const rewrittenTag = line.replace(/URI="([^"]+)"/gi, (_fullMatch, ref: string) => {
+        const proxied = buildProxiedHlsPath(stationId, ref, baseUrl);
+        if (!proxied) {
+          blockedTagUri = true;
+          return '';
+        }
+        return `URI="${proxied}"`;
+      });
+      if (blockedTagUri) {
+        if (/^#EXT-X-STREAM-INF/i.test(trimmed)) {
+          skipNextUriLine = true;
+        }
+        continue;
       }
-      return buildProxiedHlsPath(stationId, trimmed, baseUrl) || line;
-    })
-    .join('\n');
+      output.push(rewrittenTag);
+      continue;
+    }
+
+    if (skipNextUriLine) {
+      skipNextUriLine = false;
+      continue;
+    }
+
+    const proxied = buildProxiedHlsPath(stationId, trimmed, baseUrl);
+    if (!proxied) {
+      if (output.length > 0 && /^#EXTINF/i.test(output[output.length - 1].trim())) {
+        output.pop();
+      }
+      continue;
+    }
+    output.push(proxied);
+  }
+
+  return output.join('\n');
 }
 
 function applyPublicRelayCors(req: express.Request, res: express.Response): void {
@@ -109,77 +251,85 @@ function applyPublicRelayCors(req: express.Request, res: express.Response): void
   res.setHeader('Access-Control-Expose-Headers', 'Content-Type, Content-Length, Accept-Ranges');
 }
 
-
-
-function isSafePublicUrl(rawUrl: string): boolean {
-  try {
-    const parsed = new URL(rawUrl);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
-    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-    if (
-      host === 'localhost' ||
-      host === '127.0.0.1' ||
-      host.startsWith('127.') ||
-      host === '::1' ||
-      host === '::' ||
-      host === '0.0.0.0' ||
-      host.startsWith('10.') ||
-      host.startsWith('192.168.') ||
-      host.startsWith('169.254.') ||
-      /^172\.(1[6-9]|2\d|3[0-1])\./.test(host) ||
-      /^100\.(6[4-9]|[7-9]\d|1[0-1]\d|12[0-7])\./.test(host) ||
-      host.startsWith('fe80:') ||
-      host.startsWith('fc') ||
-      host.startsWith('fd') ||
-      host.startsWith('::ffff:') ||
-      host.endsWith('.localhost') ||
-      host.endsWith('.local') ||
-      host.endsWith('.internal')
-    ) {
-      return false;
-    }
-    return true;
-  } catch {
-    return false;
+function parseTrustProxy(raw?: string): boolean | number | string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const lower = trimmed.toLowerCase();
+  if (lower === 'false') return false;
+  if (lower === 'true') return 1;
+  if (/^\d+$/.test(trimmed)) {
+    const hops = Number(trimmed);
+    return Number.isSafeInteger(hops) ? hops : undefined;
   }
-}
-
-async function fetchStreamWithSafeRedirects(
-  initialUrl: string,
-  method: 'HEAD' | 'GET',
-  signal: AbortSignal,
-  headers: Record<string, string>
-): Promise<{ response: globalThis.Response; finalUrl: string }> {
-  let currentUrl = initialUrl;
-  for (let hop = 0; hop < 5; hop++) {
-    await validateSafeRemoteUrl(currentUrl, '广播流');
-    const attempt = await fetch(currentUrl, {
-      method,
-      signal,
-      redirect: 'manual',
-      headers,
-    });
-
-    if (attempt.status >= 300 && attempt.status < 400) {
-      await attempt.body?.cancel().catch(() => {});
-      const location = attempt.headers.get('location');
-      if (!location) {
-        throw new Error('Upstream redirect missing location');
-      }
-      const nextUrl = new URL(location, currentUrl);
-      await validateSafeRemoteUrl(nextUrl.toString(), '广播流');
-      currentUrl = nextUrl.toString();
-      continue;
-    }
-
-    return { response: attempt, finalUrl: currentUrl };
-  }
-  throw new Error('Too many upstream redirects');
+  return trimmed;
 }
 
 async function createServer() {
   const app = express();
+  app.disable('x-powered-by');
+  const trustProxy = parseTrustProxy(process.env.TRUST_PROXY);
+  if (trustProxy !== undefined) {
+    app.set('trust proxy', trustProxy);
+  }
+
+  // Baseline response hardening (kept iframe-safe without X-Frame-Options)
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    next();
+  });
+
+  app.use(
+    compression({
+      filter: (req, res) => {
+        if (
+          req.path.startsWith('/api/stream') ||
+          req.path.startsWith('/api/webdav/stream')
+        ) {
+          return false;
+        }
+        return compression.filter(req, res);
+      },
+    })
+  );
+
   app.use(express.json({ limit: '64kb' }));
+
+  const stationsLimiter = createRateLimiter({
+    windowMs: 60_000,
+    max: 120,
+    message: '请求过于频繁，请稍后再试',
+  });
+  const webdavConnectLimiter = createRateLimiter({
+    windowMs: 5 * 60_000,
+    max: 15,
+    message: 'WebDAV 连接尝试过于频繁，请 5 分钟后再试',
+  });
+  const webdavApiLimiter = createRateLimiter({
+    windowMs: 60_000,
+    max: 90,
+    message: 'WebDAV 目录请求过于频繁，请稍后再试',
+  });
+  const streamLimiter = createRateLimiter({
+    windowMs: 60_000,
+    max: 150,
+    message: '音频流请求过于频繁，请稍后再试',
+  });
+  const hlsLimiter = createRateLimiter({
+    windowMs: 60_000,
+    max: 800,
+    message: 'HLS 分片请求过于频繁，请稍后再试',
+  });
+  const streamConcurrencyGuard = limitConcurrentConnections(
+    20,
+    '当前并发音频流数量已达上限，请关闭多余播放窗口后重试'
+  );
+  const hlsConcurrencyGuard = limitConcurrentConnections(
+    32,
+    '当前并发 HLS 请求已达上限，请稍后重试'
+  );
 
   app.options('/api/health', (req, res) => {
     applyPublicRelayCors(req, res);
@@ -206,18 +356,19 @@ async function createServer() {
     });
   });
 
-  app.post('/api/webdav/connect', handleWebDavConnect);
-  app.post('/api/webdav/list', handleWebDavList);
-  app.post('/api/webdav/disconnect', handleWebDavDisconnect);
-  app.head('/api/webdav/stream', handleWebDavStream);
-  app.get('/api/webdav/stream', handleWebDavStream);
+  app.post('/api/webdav/connect', webdavConnectLimiter, handleWebDavConnect);
+  app.post('/api/webdav/list', webdavApiLimiter, handleWebDavList);
+  app.post('/api/webdav/stream-token', webdavApiLimiter, handleWebDavStreamToken);
+  app.post('/api/webdav/disconnect', webdavApiLimiter, handleWebDavDisconnect);
+  app.head('/api/webdav/stream', streamLimiter, streamConcurrencyGuard, handleWebDavStream);
+  app.get('/api/webdav/stream', streamLimiter, streamConcurrencyGuard, handleWebDavStream);
 
   app.options('/api/stations', (req, res) => {
     applyPublicRelayCors(req, res);
     res.status(204).end();
   });
 
-  app.get('/api/stations', (req, res) => {
+  app.get('/api/stations', stationsLimiter, (req, res) => {
     applyPublicRelayCors(req, res);
     const routing = {
       cnProxyOrigin: CN_STREAM_PROXY_ORIGIN,
@@ -251,6 +402,7 @@ async function createServer() {
     const connectTimer = setTimeout(() => controller.abort(), 18000);
     let idleTimer: ReturnType<typeof setTimeout> | null = null;
     let nodeStream: Readable | null = null;
+    let closeAgent: (() => void) | null = null;
 
     const clearIdleTimer = () => {
       if (idleTimer !== null) {
@@ -274,6 +426,7 @@ async function createServer() {
         controller.abort();
         nodeStream?.destroy();
       }
+      closeAgent?.();
     });
 
     try {
@@ -286,18 +439,22 @@ async function createServer() {
 
       // Many Icecast/Shoutcast/Qingting streams reject or choke on HEAD (400/404/socket error),
       // so probe headers via GET and abort the body immediately for HEAD requests.
-      const { response: upstream } = await fetchStreamWithSafeRedirects(
-        targetUrl,
-        'GET',
-        controller.signal,
-        upstreamHeaders
-      );
+      const result = await fetchWithPinnedSsrf(targetUrl, {
+        method: 'GET',
+        signal: controller.signal,
+        headers: upstreamHeaders,
+        label: '广播流',
+        maxRedirects: 5,
+      });
+      closeAgent = result.closeAgent;
+      const upstream = result.response;
 
       clearTimeout(connectTimer);
 
       if (!upstream.ok || (!isHead && !upstream.body)) {
         await upstream.body?.cancel().catch(() => {});
         controller.abort();
+        closeAgent();
         res.status(502).json({ error: `Upstream returned ${upstream.status}` });
         return;
       }
@@ -311,6 +468,7 @@ async function createServer() {
       if (isHead) {
         await upstream.body?.cancel().catch(() => {});
         controller.abort();
+        closeAgent();
         res.status(200).end();
         return;
       }
@@ -319,10 +477,17 @@ async function createServer() {
       nodeStream = Readable.fromWeb(upstream.body as unknown as import('stream/web').ReadableStream);
       resetIdleTimer();
       nodeStream.on('data', resetIdleTimer);
-      nodeStream.on('end', clearIdleTimer);
-      nodeStream.on('close', clearIdleTimer);
+      nodeStream.on('end', () => {
+        clearIdleTimer();
+        closeAgent?.();
+      });
+      nodeStream.on('close', () => {
+        clearIdleTimer();
+        closeAgent?.();
+      });
       nodeStream.on('error', () => {
         clearIdleTimer();
+        closeAgent?.();
         if (!res.headersSent) res.status(502).end();
         else res.end();
       });
@@ -330,14 +495,15 @@ async function createServer() {
     } catch {
       clearTimeout(connectTimer);
       clearIdleTimer();
+      closeAgent?.();
       if (!res.headersSent) {
         res.status(504).json({ error: 'Stream connection timed out or unavailable' });
       }
     }
   };
 
-  app.head('/api/stream', handleRadioStreamProxy);
-  app.get('/api/stream', handleRadioStreamProxy);
+  app.head('/api/stream', streamLimiter, streamConcurrencyGuard, handleRadioStreamProxy);
+  app.get('/api/stream', streamLimiter, streamConcurrencyGuard, handleRadioStreamProxy);
 
   app.options('/api/hls', (req, res) => {
     applyPublicRelayCors(req, res);
@@ -374,33 +540,59 @@ async function createServer() {
     res.setTimeout(0);
     const controller = new AbortController();
     const connectTimer = setTimeout(() => controller.abort(), 15000);
+    let idleTimer: ReturnType<typeof setTimeout> | null = null;
     let nodeStream: Readable | null = null;
+    let closeAgent: (() => void) | null = null;
+
+    const clearIdleTimer = () => {
+      if (idleTimer !== null) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+    };
+
+    const resetIdleTimer = () => {
+      clearIdleTimer();
+      idleTimer = setTimeout(() => {
+        controller.abort();
+        nodeStream?.destroy(new Error('HLS upstream idle timeout'));
+      }, 30000);
+    };
 
     res.on('close', () => {
       if (!res.writableEnded) {
         clearTimeout(connectTimer);
+        clearIdleTimer();
         controller.abort();
         nodeStream?.destroy();
+      } else {
+        clearIdleTimer();
       }
+      closeAgent?.();
     });
 
     try {
-      const { response: upstream, finalUrl } = await fetchStreamWithSafeRedirects(
-        targetUrl,
-        'GET',
-        controller.signal,
-        {
+      const result = await fetchWithPinnedSsrf(targetUrl, {
+        method: 'GET',
+        signal: controller.signal,
+        headers: {
           'User-Agent':
             'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15',
           Accept: '*/*',
           Connection: 'keep-alive',
-        }
-      );
+        },
+        label: 'HLS 广播流',
+        maxRedirects: 5,
+      });
+      closeAgent = result.closeAgent;
+      const upstream = result.response;
+      const finalUrl = result.finalUrl;
 
       if (!upstream.ok || (!isHead && !upstream.body)) {
         clearTimeout(connectTimer);
         await upstream.body?.cancel().catch(() => {});
         controller.abort();
+        closeAgent();
         res.status(502).json({ error: `Upstream returned ${upstream.status}` });
         return;
       }
@@ -425,6 +617,7 @@ async function createServer() {
         clearTimeout(connectTimer);
         await upstream.body?.cancel().catch(() => {});
         controller.abort();
+        closeAgent();
         res.setHeader(
           'Content-Type',
           isPlaylist ? 'application/vnd.apple.mpegurl; charset=utf-8' : contentType
@@ -435,12 +628,13 @@ async function createServer() {
       }
 
       if (isPlaylist) {
-        const text = await upstream.text();
+        const text = await readResponseTextWithLimit(
+          upstream,
+          2 * 1024 * 1024,
+          'Playlist too large'
+        );
         clearTimeout(connectTimer);
-        if (text.length > 2 * 1024 * 1024) {
-          res.status(502).json({ error: 'Playlist too large' });
-          return;
-        }
+        closeAgent();
         const rewritten = rewriteHlsPlaylist(text, station.id, finalUrl);
         res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
         res.setHeader('Cache-Control', 'no-cache, no-store');
@@ -459,22 +653,134 @@ async function createServer() {
       res.setHeader('Cache-Control', 'no-cache, no-store');
       res.setHeader('X-Accel-Buffering', 'no');
 
+      res.socket?.setKeepAlive(true, 15000);
       nodeStream = Readable.fromWeb(upstream.body as unknown as import('stream/web').ReadableStream);
+      resetIdleTimer();
+      nodeStream.on('data', resetIdleTimer);
       nodeStream.on('error', () => {
+        clearIdleTimer();
+        closeAgent?.();
         if (!res.headersSent) res.status(502).end();
         else res.end();
       });
+      nodeStream.on('close', () => {
+        clearIdleTimer();
+        closeAgent?.();
+      });
+      nodeStream.on('end', () => {
+        clearIdleTimer();
+        closeAgent?.();
+      });
       nodeStream.pipe(res);
-    } catch {
+    } catch (err) {
       clearTimeout(connectTimer);
+      clearIdleTimer();
+      closeAgent?.();
       if (!res.headersSent) {
-        res.status(504).json({ error: 'HLS stream connection timed out or unavailable' });
+        if (err instanceof PayloadTooLargeError) {
+          res.status(502).json({ error: err.message });
+        } else {
+          res.status(504).json({ error: 'HLS stream connection timed out or unavailable' });
+        }
       }
     }
   };
 
-  app.head('/api/hls', handleHlsProxy);
-  app.get('/api/hls', handleHlsProxy);
+  app.head('/api/hls', hlsLimiter, hlsConcurrencyGuard, handleHlsProxy);
+  app.get('/api/hls', hlsLimiter, hlsConcurrencyGuard, handleHlsProxy);
+
+  const m3uFetchLimiter = createRateLimiter({
+    windowMs: 60_000,
+    max: 12,
+    message: 'M3U 订阅拉取过于频繁，请稍后再试',
+  });
+  const m3uConcurrencyGuard = limitConcurrentConnections(
+    3,
+    '当前 M3U 订阅拉取并发已达上限，请稍后再试'
+  );
+
+  app.post('/api/tv/fetch-m3u', m3uFetchLimiter, m3uConcurrencyGuard, async (req, res) => {
+    const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+    if (!rawUrl || !isSafePublicUrl(rawUrl)) {
+      res.status(400).json({ error: '请输入有效的公开 http:// 或 https:// 订阅地址' });
+      return;
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10_000);
+    let closeAgent: (() => void) | null = null;
+    try {
+      const result = await fetchWithPinnedSsrf(rawUrl, {
+        method: 'GET',
+        signal: controller.signal,
+        headers: {
+          'User-Agent': 'XinghaiFM/1.0',
+          Accept: 'application/vnd.apple.mpegurl, application/x-mpegurl, audio/mpegurl, text/plain, */*',
+        },
+        label: 'M3U 订阅源',
+        maxRedirects: 4,
+        stripAuthOnCrossOrigin: true,
+      });
+      closeAgent = result.closeAgent;
+      const upstream = result.response;
+      if (!upstream.ok || !upstream.body) {
+        await upstream.body?.cancel().catch(() => {});
+        res.status(502).json({ error: `订阅源返回 HTTP ${upstream.status}` });
+        return;
+      }
+
+      const contentType = (upstream.headers.get('content-type') || '').toLowerCase();
+      if (
+        contentType &&
+        !contentType.includes('text/') &&
+        !contentType.includes('mpegurl') &&
+        !contentType.includes('m3u') &&
+        !contentType.includes('octet-stream')
+      ) {
+        await upstream.body.cancel().catch(() => {});
+        res.status(415).json({ error: '目标地址返回的不是 M3U 文本或播放列表格式' });
+        return;
+      }
+
+      const maxBytes = 1536 * 1024; // 1.5 MB
+      const text = await readResponseTextWithLimit(
+        upstream,
+        maxBytes,
+        'M3U 订阅文件超过 1.5 MB 大小限制'
+      );
+
+      const headSample = text.slice(0, 512).trimStart().toLowerCase();
+      if (headSample.startsWith('<!doctype html') || headSample.startsWith('<html')) {
+        res.status(422).json({ error: '目标地址返回了网页内容而非 M3U 播放列表' });
+        return;
+      }
+
+      const looksLikeM3uOrLinks =
+        /#EXTM3U/i.test(text) ||
+        /#EXTINF/i.test(text) ||
+        /^https?:\/\/\S+/im.test(text);
+      if (!looksLikeM3uOrLinks) {
+        res.status(422).json({ error: '未在响应中识别到有效的 M3U 频道内容' });
+        return;
+      }
+
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        text,
+        finalUrl: result.finalUrl,
+        fetchedAt: Date.now(),
+      });
+    } catch (err) {
+      if (err instanceof PayloadTooLargeError) {
+        res.status(413).json({ error: err.message });
+      } else {
+        res.status(504).json({ error: '拉取 M3U 订阅超时或地址不可达' });
+      }
+    } finally {
+      clearTimeout(timer);
+      closeAgent?.();
+    }
+  });
 
   const httpServer = http.createServer(app);
   // Node 18+ defaults requestTimeout to 300s (5 minutes), which would abort long-lived
@@ -483,7 +789,7 @@ async function createServer() {
   httpServer.keepAliveTimeout = 65_000;
   httpServer.headersTimeout = 66_000;
 
-  if (process.env.NODE_ENV !== 'production') {
+  if (isDevMode) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: {
@@ -496,6 +802,7 @@ async function createServer() {
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(__dirname, 'dist');
+    const assetsDirPrefix = `${path.join(distPath, 'assets')}${path.sep}`;
     app.use(
       express.static(distPath, {
         setHeaders: (res, filePath) => {
@@ -507,6 +814,8 @@ async function createServer() {
             res.setHeader('Cache-Control', 'no-cache');
           } else if (filePath.endsWith('index.html')) {
             res.setHeader('Cache-Control', 'no-cache');
+          } else if (filePath.startsWith(assetsDirPrefix)) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
           }
         },
       })
@@ -524,6 +833,17 @@ async function createServer() {
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }
+
+  const shutdown = () => {
+    const forceTimer = setTimeout(() => process.exit(0), 5000);
+    forceTimer.unref();
+    httpServer.close(() => {
+      clearTimeout(forceTimer);
+      process.exit(0);
+    });
+  };
+  process.once('SIGTERM', shutdown);
+  process.once('SIGINT', shutdown);
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`Xinghai FM server running on http://0.0.0.0:${PORT}`);

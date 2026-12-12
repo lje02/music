@@ -15,10 +15,16 @@ import {
   Radio,
   SkipBack,
   SkipForward,
+  Tv,
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import type { AudioSourceMode } from '../hooks/useRadioPlayer.ts';
+import type {
+  AudioSourceMode,
+  GetProgressSnapshotFn,
+  SubscribeProgressFn,
+} from '../hooks/useRadioPlayer.ts';
+import { usePlaybackProgress } from '../hooks/useRadioPlayer.ts';
 import type { AudioChannelMode, PlaybackStatus, RadioStation } from '../types/radio.ts';
 import type { WebDavTrack } from '../types/webdav.ts';
 import { isIosDevice } from '../utils/audioDsp.ts';
@@ -29,8 +35,8 @@ interface PlayerBarProps {
   sourceMode: AudioSourceMode;
   station: RadioStation | null;
   track: WebDavTrack | null;
-  trackCurrentTime: number;
-  trackDuration: number;
+  subscribeProgress: SubscribeProgressFn;
+  getProgressSnapshot: GetProgressSnapshotFn;
   status: PlaybackStatus;
   errorMessage: string | null;
   isReconnecting?: boolean;
@@ -39,7 +45,6 @@ interface PlayerBarProps {
   volume: number;
   isMuted: boolean;
   isFavorite: boolean;
-  elapsedSeconds: number;
   sleepSecondsLeft: number | null;
   channelMode?: AudioChannelMode;
   airplayAvailable?: boolean;
@@ -67,12 +72,122 @@ function formatDuration(sec: number): string {
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
+function WebDavProgressBars({
+  subscribeProgress,
+  getProgressSnapshot,
+  onSeekTrack,
+}: {
+  subscribeProgress: SubscribeProgressFn;
+  getProgressSnapshot: GetProgressSnapshotFn;
+  onSeekTrack: (seconds: number) => void;
+}) {
+  const { trackCurrentTime, trackDuration } = usePlaybackProgress(
+    subscribeProgress,
+    getProgressSnapshot
+  );
+  if (trackDuration <= 0) return null;
+  const pct = Math.min(100, Math.max(0, (trackCurrentTime / trackDuration) * 100));
+
+  return (
+    <>
+      <div className="h-[2px] w-full bg-black/10 dark:bg-white/10 md:hidden">
+        <div
+          className="h-full bg-[#E13B2B] transition-[width] duration-300"
+          style={{ width: `${pct}%` }}
+        />
+      </div>
+      <div className="mx-auto hidden px-5 pt-2 md:block">
+        <input
+          type="range"
+          min={0}
+          max={trackDuration}
+          step={1}
+          value={Math.min(trackCurrentTime, trackDuration)}
+          onChange={(e) => onSeekTrack(parseFloat(e.target.value))}
+          aria-label="拖动调节歌曲播放进度"
+          className="studio-slider block h-5 w-full"
+        />
+      </div>
+    </>
+  );
+}
+
+function PlayerBarStatusLine({
+  isWebDav,
+  status,
+  errorMessage,
+  isReconnecting,
+  reconnectAttempt,
+  reconnectSecondsLeft,
+  subscribeProgress,
+  getProgressSnapshot,
+}: {
+  isWebDav: boolean;
+  status: PlaybackStatus;
+  errorMessage: string | null;
+  isReconnecting: boolean;
+  reconnectAttempt: number;
+  reconnectSecondsLeft: number;
+  subscribeProgress: SubscribeProgressFn;
+  getProgressSnapshot: GetProgressSnapshotFn;
+}) {
+  const { elapsedSeconds, trackCurrentTime, trackDuration } = usePlaybackProgress(
+    subscribeProgress,
+    getProgressSnapshot
+  );
+  const isPlaying = status === 'playing';
+  const isConnecting = status === 'connecting';
+  const isError = status === 'error';
+
+  const statusText = isReconnecting
+    ? `重连中 (${reconnectAttempt}次 · ${reconnectSecondsLeft}s)`
+    : isWebDav
+      ? isPlaying
+        ? `${formatDuration(trackCurrentTime)} / ${trackDuration > 0 ? formatDuration(trackDuration) : '--:--'}`
+        : isConnecting
+          ? '正在缓冲音频…'
+          : isError
+            ? '播放出错'
+            : '个人曲库已暂停'
+      : isPlaying
+        ? `正在直播 · ${formatDuration(elapsedSeconds)}`
+        : isConnecting
+          ? '正在连接广播流…'
+          : isError
+            ? '信号暂时中断'
+            : '准备收听';
+
+  return (
+    <span
+      className={`inline-flex items-center gap-1 truncate ${
+        isError
+          ? 'text-[#DC2626] dark:text-[#F87171]'
+          : isReconnecting
+            ? 'text-[#B45309] dark:text-[#FCD34D]'
+            : isPlaying
+              ? 'text-[#E13B2B]'
+              : 'text-[#5A606D] dark:text-[#9CA3AF]'
+      }`}
+      title={errorMessage || statusText}
+    >
+      {isConnecting ? (
+        <Loader2 className="h-3 w-3 shrink-0 animate-spin" aria-hidden="true" />
+      ) : isError ? (
+        <AlertCircle className="h-3 w-3 shrink-0" aria-hidden="true" />
+      ) : (
+        <Radio className="hidden h-3 w-3 shrink-0 sm:inline" aria-hidden="true" />
+      )}
+      <span className="font-mono-tuner truncate">{statusText}</span>
+    </span>
+  );
+}
+
 export function PlayerBar({
   sourceMode,
   station,
   track,
-  trackCurrentTime,
-  trackDuration,
+  subscribeProgress,
+  getProgressSnapshot,
   status,
   errorMessage,
   isReconnecting = false,
@@ -81,7 +196,6 @@ export function PlayerBar({
   volume,
   isMuted,
   isFavorite,
-  elapsedSeconds,
   sleepSecondsLeft,
   channelMode = 'direct',
   airplayAvailable = false,
@@ -110,25 +224,6 @@ export function PlayerBar({
 
   const isPlaying = status === 'playing';
   const isConnecting = status === 'connecting';
-  const isError = status === 'error';
-
-  const statusText = isReconnecting
-    ? `重连中 (${reconnectAttempt}次 · ${reconnectSecondsLeft}s)`
-    : isWebDav
-      ? isPlaying
-        ? `${formatDuration(trackCurrentTime)} / ${trackDuration > 0 ? formatDuration(trackDuration) : '--:--'}`
-        : isConnecting
-          ? '正在缓冲音频…'
-          : isError
-            ? '播放出错'
-            : '个人曲库已暂停'
-      : isPlaying
-        ? `正在直播 · ${formatDuration(elapsedSeconds)}`
-        : isConnecting
-          ? '正在连接广播流…'
-          : isError
-            ? '信号暂时中断'
-            : '准备收听';
 
   const mobileTabs: { id: NavSection; label: string; isActive: boolean; Icon: typeof Radio }[] = [
     {
@@ -144,6 +239,12 @@ export function PlayerBar({
       Icon: Compass,
     },
     {
+      id: 'tv',
+      label: '电视',
+      isActive: activeNav === 'tv',
+      Icon: Tv,
+    },
+    {
       id: 'favorites',
       label: '收藏',
       isActive: activeNav === 'favorites',
@@ -157,10 +258,8 @@ export function PlayerBar({
     },
   ];
 
-  const webDavProgressPct =
-    isWebDav && trackDuration > 0
-      ? Math.min(100, Math.max(0, (trackCurrentTime / trackDuration) * 100))
-      : 0;
+  const showMiniPlayerRow =
+    hasMedia && (activeNav !== 'tv' || isPlaying || isConnecting);
 
   return (
     <div
@@ -168,34 +267,16 @@ export function PlayerBar({
       aria-label="电台与曲库播放控制栏"
       className="ios-glass-dock fixed inset-x-0 bottom-0 z-40 pb-[env(safe-area-inset-bottom)] md:inset-x-auto md:bottom-4 md:left-1/2 md:w-[calc(100%-3rem)] md:max-w-[1232px] md:-translate-x-1/2 md:rounded-3xl md:border md:border-white/75 md:pb-0 md:shadow-[0_20px_50px_-14px_rgba(15,23,42,0.2)] md:dark:border-white/15 md:dark:shadow-[0_24px_56px_-12px_rgba(0,0,0,0.82)]"
     >
-      {/* Mobile thin progress hairline for WebDAV tracks */}
-      {isWebDav && trackDuration > 0 && (
-        <div className="h-[2px] w-full bg-black/10 dark:bg-white/10 md:hidden">
-          <div
-            className="h-full bg-[#E13B2B] transition-[width] duration-300"
-            style={{ width: `${webDavProgressPct}%` }}
-          />
-        </div>
-      )}
-
-      {/* Desktop Interactive seek progress bar for WebDAV tracks */}
-      {isWebDav && trackDuration > 0 && (
-        <div className="mx-auto hidden px-5 pt-2 md:block">
-          <input
-            type="range"
-            min={0}
-            max={trackDuration}
-            step={1}
-            value={Math.min(trackCurrentTime, trackDuration)}
-            onChange={(e) => onSeekTrack(parseFloat(e.target.value))}
-            aria-label="拖动调节歌曲播放进度"
-            className="studio-slider block h-5 w-full"
-          />
-        </div>
+      {isWebDav && showMiniPlayerRow && (
+        <WebDavProgressBars
+          subscribeProgress={subscribeProgress}
+          getProgressSnapshot={getProgressSnapshot}
+          onSeekTrack={onSeekTrack}
+        />
       )}
 
       {/* Compact Mini-Player Row (48px height on mobile, floating glass dock on desktop) */}
-      {hasMedia && (
+      {showMiniPlayerRow && (
         <div className="mx-auto flex h-12 items-center justify-between gap-2 px-3 md:h-auto md:gap-4 md:px-5 md:py-2.5">
           {/* Left: Tapping identity expands Full-Screen Player Sheet on mobile */}
           <button
@@ -234,27 +315,16 @@ export function PlayerBar({
                 <span className="hidden sm:inline" aria-hidden="true">
                   ·
                 </span>
-                <span
-                  className={`inline-flex items-center gap-1 truncate ${
-                    isError
-                      ? 'text-[#DC2626] dark:text-[#F87171]'
-                      : isReconnecting
-                        ? 'text-[#B45309] dark:text-[#FCD34D]'
-                        : isPlaying
-                          ? 'text-[#E13B2B]'
-                          : 'text-[#5A606D] dark:text-[#9CA3AF]'
-                  }`}
-                  title={errorMessage || statusText}
-                >
-                  {isConnecting ? (
-                    <Loader2 className="h-3 w-3 shrink-0 animate-spin" aria-hidden="true" />
-                  ) : isError ? (
-                    <AlertCircle className="h-3 w-3 shrink-0" aria-hidden="true" />
-                  ) : (
-                    <Radio className="hidden h-3 w-3 shrink-0 sm:inline" aria-hidden="true" />
-                  )}
-                  <span className="font-mono-tuner truncate">{statusText}</span>
-                </span>
+                <PlayerBarStatusLine
+                  isWebDav={isWebDav}
+                  status={status}
+                  errorMessage={errorMessage}
+                  isReconnecting={isReconnecting}
+                  reconnectAttempt={reconnectAttempt}
+                  reconnectSecondsLeft={reconnectSecondsLeft}
+                  subscribeProgress={subscribeProgress}
+                  getProgressSnapshot={getProgressSnapshot}
+                />
               </div>
             </div>
           </button>
@@ -484,10 +554,10 @@ export function PlayerBar({
         </div>
       )}
 
-      {/* Mobile Native 4-Tab Bottom Navigation Bar (48px height, <=15% total sticky height) */}
+      {/* Mobile Native 5-Tab Bottom Navigation Bar (48px height, <=15% total sticky height) */}
       <nav
         aria-label="底部主导航"
-        className="grid h-12 grid-cols-4 items-center border-t border-black/[0.06] dark:border-white/[0.08] md:hidden"
+        className="grid h-12 grid-cols-5 items-center border-t border-black/[0.06] dark:border-white/[0.08] md:hidden"
       >
         {mobileTabs.map(({ id, label, isActive, Icon }) => (
           <button
@@ -504,7 +574,7 @@ export function PlayerBar({
             {isActive && (
               <span
                 aria-hidden="true"
-                className="absolute inset-x-3 inset-y-1 -z-10 rounded-2xl bg-[#E13B2B]/10 dark:bg-[#E13B2B]/15"
+                className="absolute inset-x-2 inset-y-1 -z-10 rounded-2xl bg-[#E13B2B]/10 dark:bg-[#E13B2B]/15"
               />
             )}
             <Icon className="h-[19px] w-[19px]" strokeWidth={isActive ? 2.25 : 1.75} aria-hidden="true" />

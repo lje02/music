@@ -59,6 +59,7 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material.icons.rounded.Storage
+import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -917,7 +918,7 @@ fun LibraryTabScreen(
     onCycleLocalSortOrder: (TrackSortOrder) -> Unit,
     onPlayLocalTrack: (AudioTrack, List<AudioTrack>) -> Unit,
     onPlayRandomLocal: () -> Unit,
-    onConnect: (url: String, basePath: String, user: String, pass: String, saveCredentials: Boolean, autoConnect: Boolean) -> Unit,
+    onConnect: (url: String, basePath: String, user: String, pass: String, saveCredentials: Boolean, autoConnect: Boolean, allowCleartextHttp: Boolean) -> Unit,
     onConnectSavedProfile: (SavedWebDavProfile) -> Unit,
     onDeleteSavedProfile: (String) -> Unit,
     onNavigate: (String) -> Unit,
@@ -935,6 +936,16 @@ fun LibraryTabScreen(
     var password by rememberSaveable { mutableStateOf("") }
     var saveCredentials by rememberSaveable { mutableStateOf(true) }
     var autoConnectOnLaunch by rememberSaveable { mutableStateOf(true) }
+    var allowCleartextHttp by rememberSaveable { mutableStateOf(false) }
+
+    LaunchedEffect(state.webdavSavedUrl, state.webdavSavedPath, state.webdavSavedUser) {
+        if (state.webdavSavedUrl.isNotBlank() && state.webdavSavedUrl != serverUrl) {
+            serverUrl = state.webdavSavedUrl
+            basePath = state.webdavSavedPath.ifBlank { "/" }
+            username = state.webdavSavedUser
+            allowCleartextHttp = false
+        }
+    }
 
     val audioPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
@@ -1657,10 +1668,15 @@ fun LibraryTabScreen(
                                                         maxLines = 1,
                                                         overflow = TextOverflow.Ellipsis,
                                                     )
+                                                    val protoBadge = if (profile.serverUrl.trim().startsWith("http://", ignoreCase = true)) {
+                                                        if (profile.allowCleartextHttp) " · HTTP 明文" else " · HTTP 需确认"
+                                                    } else {
+                                                        ""
+                                                    }
                                                     Text(
-                                                        text = "${profile.username.ifBlank { "匿名" }} · 上次路径 ${profile.lastPath}",
+                                                        text = "${profile.username.ifBlank { "匿名" }} · 上次路径 ${profile.lastPath}$protoBadge",
                                                         fontSize = 11.sp,
-                                                        color = glass.textSecondary,
+                                                        color = if (protoBadge.isNotEmpty() && !profile.allowCleartextHttp) AccentCrimson else glass.textSecondary,
                                                         maxLines = 1,
                                                         overflow = TextOverflow.Ellipsis,
                                                     )
@@ -1705,10 +1721,17 @@ fun LibraryTabScreen(
                                 color = glass.textSecondary,
                             )
 
+                            val isCleartextHttpUrl = serverUrl.trim().startsWith("http://", ignoreCase = true)
+
                             OutlinedTextField(
                                 value = serverUrl,
-                                onValueChange = { serverUrl = it },
-                                label = { Text("服务器地址 (例: https://nas.example.com:5006)") },
+                                onValueChange = { nextUrl ->
+                                    if (nextUrl.trim().lowercase() != serverUrl.trim().lowercase()) {
+                                        allowCleartextHttp = false
+                                    }
+                                    serverUrl = nextUrl
+                                },
+                                label = { Text("服务器地址 (推荐 https://nas.example.com:5006)") },
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth(),
                             )
@@ -1734,6 +1757,56 @@ fun LibraryTabScreen(
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth(),
                             )
+
+                            if (isCleartextHttpUrl) {
+                                GlassInsetPanel(
+                                    cornerRadius = 14.dp,
+                                    standalone = true,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .border(1.dp, Color(0xFFF59E0B).copy(alpha = 0.55f), RoundedCornerShape(14.dp)),
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Row(verticalAlignment = Alignment.Top) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Warning,
+                                                contentDescription = null,
+                                                tint = Color(0xFFF59E0B),
+                                                modifier = Modifier
+                                                    .size(18.dp)
+                                                    .padding(top = 1.dp),
+                                            )
+                                            Spacer(modifier = Modifier.width(8.dp))
+                                            Text(
+                                                text = "安全警告：http:// 为明文传输协议，WebDAV 账号密码与音频流量存在窃听风险。公网环境强烈建议改用 https://，仅在可信局域网内手动开启下方授权。",
+                                                fontSize = 11.5.sp,
+                                                lineHeight = 16.sp,
+                                                color = glass.textPrimary,
+                                            )
+                                        }
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Text(
+                                                text = "允许 HTTP 明文传输凭据",
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                color = if (allowCleartextHttp) Color(0xFFF59E0B) else glass.textPrimary,
+                                            )
+                                            Switch(
+                                                checked = allowCleartextHttp,
+                                                onCheckedChange = { allowCleartextHttp = it },
+                                                colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = AccentCrimson),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
 
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -1769,9 +1842,17 @@ fun LibraryTabScreen(
 
                             Button(
                                 onClick = {
-                                    onConnect(serverUrl, basePath, username, password, saveCredentials, autoConnectOnLaunch)
+                                    onConnect(
+                                        serverUrl,
+                                        basePath,
+                                        username,
+                                        password,
+                                        saveCredentials,
+                                        autoConnectOnLaunch,
+                                        allowCleartextHttp,
+                                    )
                                 },
-                                enabled = !state.webdavLoading && serverUrl.isNotBlank(),
+                                enabled = !state.webdavLoading && serverUrl.isNotBlank() && (!isCleartextHttpUrl || allowCleartextHttp),
                                 colors = ButtonDefaults.buttonColors(containerColor = AccentCrimson),
                                 shape = RoundedCornerShape(14.dp),
                                 modifier = Modifier
@@ -1783,7 +1864,15 @@ fun LibraryTabScreen(
                                     Spacer(modifier = Modifier.width(8.dp))
                                     Text("正在握手验证…", color = Color.White)
                                 } else {
-                                    Text("连接并浏览远程曲库", color = Color.White, fontWeight = FontWeight.SemiBold)
+                                    Text(
+                                        text = if (isCleartextHttpUrl && !allowCleartextHttp) {
+                                            "请先确认 HTTP 明文风险或改用 HTTPS"
+                                        } else {
+                                            "连接并浏览远程曲库"
+                                        },
+                                        color = Color.White,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
                                 }
                             }
                         }
@@ -1817,11 +1906,12 @@ fun LibraryTabScreen(
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
+                                    val isCleartextConn = state.webdavConnection.serverUrl.trim().startsWith("http://", ignoreCase = true)
                                     Text(
-                                        text = "当前路径: ${state.webdavCurrentPath}",
+                                        text = "当前路径: ${state.webdavCurrentPath}${if (isCleartextConn) " · HTTP 明文" else ""}",
                                         fontFamily = FontFamily.Monospace,
                                         fontSize = 11.sp,
-                                        color = glass.textSecondary,
+                                        color = if (isCleartextConn) Color(0xFFF59E0B) else glass.textSecondary,
                                         maxLines = 1,
                                     )
                                 }

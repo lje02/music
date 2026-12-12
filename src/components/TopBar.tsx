@@ -2,7 +2,7 @@ import { Monitor, Moon, SlidersHorizontal, Sun } from 'lucide-react';
 import type { ThemePreference } from '../hooks/useTheme.ts';
 import { PWAInstallButton } from './PWAInstallButton.tsx';
 
-export type NavSection = 'discover' | 'regions' | 'genres' | 'favorites' | 'library';
+export type NavSection = 'discover' | 'regions' | 'genres' | 'tv' | 'favorites' | 'library';
 
 interface TopBarProps {
   activeNav: NavSection;
@@ -18,6 +18,7 @@ const NAV_ITEMS: { id: NavSection; label: string }[] = [
   { id: 'discover', label: '发现电台' },
   { id: 'regions', label: '地区频段' },
   { id: 'genres', label: '音乐流派' },
+  { id: 'tv', label: '电视直播' },
   { id: 'favorites', label: '我的收藏' },
   { id: 'library', label: '个人曲库' },
 ];
@@ -61,7 +62,7 @@ export function TopBar({
                 key={item.id}
                 type="button"
                 onClick={() => onSelectNav(item.id)}
-                className={`relative rounded-full px-3.5 py-1.5 text-[13px] whitespace-nowrap shrink-0 transition-all duration-200 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#E13B2B] ${
+                className={`relative rounded-full px-3 py-1.5 text-[13px] whitespace-nowrap shrink-0 transition-all duration-200 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#E13B2B] lg:px-3.5 ${
                   isActive
                     ? 'ios-glass-control font-semibold text-[#18191C] dark:text-[#F5F2EB]'
                     : 'text-[#3F4554] hover:text-[#18191C] dark:text-[#C4CCD9] dark:hover:text-[#F5F2EB]'

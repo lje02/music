@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { memo, useEffect, useState } from 'react';
 import { Radio } from 'lucide-react';
 import { resolveStationArtworkUrl } from '../data/stationArtwork.ts';
 import type { RadioStation } from '../types/radio.ts';
@@ -13,14 +13,14 @@ const REGION_PALETTE: Record<string, string> = {
   mainland: 'from-[#221A18] via-[#15171C] to-[#0E1014]',
   hongkong: 'from-[#171C28] via-[#13151B] to-[#0D0F13]',
   taiwan: 'from-[#211C16] via-[#15171B] to-[#0E1014]',
-  macau: 'from-[#1D1B22] via-[#14161B] to-[#0D0F12]',
   southeast_asia: 'from-[#17211E] via-[#13161B] to-[#0E1014]',
   americas_oceania: 'from-[#161D24] via-[#13161B] to-[#0D0F13]',
+  europe_americas: 'from-[#1B1D29] via-[#13161D] to-[#0D0F14]',
   global_net: 'from-[#211821] via-[#14161B] to-[#0D0E12]',
   news: 'from-[#261717] via-[#16181E] to-[#0D0F13]',
 };
 
-export function StationArtwork({ station, className = '', compact = false }: StationArtworkProps) {
+export const StationArtwork = memo(function StationArtwork({ station, className = '', compact = false }: StationArtworkProps) {
   const imgPath = resolveStationArtworkUrl(station);
   const [imgFailed, setImgFailed] = useState(false);
 
@@ -87,4 +87,4 @@ export function StationArtwork({ station, className = '', compact = false }: Sta
       )}
     </div>
   );
-}
+});

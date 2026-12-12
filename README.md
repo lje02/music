@@ -80,11 +80,11 @@ cd music
 docker compose up -d --build
 ```
 
-- 默认仅绑定在宿主机本机回环地址 `127.0.0.1:8000`（不直接对公网开放端口）。如需更换宿主机端口（例如改用 `8080`）：
+- 默认仅绑定在宿主机本机回环地址 `127.0.0.1:8000`（不直接对公网开放端口），供 Nginx / Caddy 等反向代理使用，并默认传入 `TRUST_PROXY=1` 以按真实客户端 IP 独立限速。如需更换宿主机端口或无代理直接开放监听：
   ```bash
   PORT=8080 docker compose up -d --build
-  # 如无反向代理、确需直接开放端口监听（不推荐公网裸奔）：
-  BIND_HOST=0.0.0.0 PORT=8000 docker compose up -d --build
+  # 如无反向代理、确需直接开放端口监听（不推荐公网裸奔，需关闭 TRUST_PROXY）：
+  BIND_HOST=0.0.0.0 PORT=8000 TRUST_PROXY=false docker compose up -d --build
   ```
 - 检查运行状态与日志：
   ```bash
@@ -97,17 +97,18 @@ docker compose up -d --build
   ```
   返回 `{"ok":true}` 即表示服务已就绪。
 
-### 方式 B：不使用 Docker，直接用 Node.js 22+ 启动
+### 方式 B：不使用 Docker，直接用 Node.js 24+ 启动
 
 ```bash
 cd /opt/music
 npm install
 npm run build
 npx esbuild server.ts --bundle --platform=node --format=esm --packages=external --outfile=server.mjs
-NODE_ENV=production PORT=8000 node server.mjs
+NODE_ENV=production PORT=8000 TRUST_PROXY=loopback node server.mjs
 ```
 
-> 建议使用 `pm2` 守护进程常驻运行：`NODE_ENV=production PORT=8000 pm2 start server.mjs --name xinghai-fm`
+> - 在本机 Nginx / Caddy 反向代理后直接运行 Node 时建议保留 `TRUST_PROXY=loopback`（或 `TRUST_PROXY=1`），避免所有用户共用限速桶；前置 CDN + Nginx 两层代理可在 `.env` 设置 `TRUST_PROXY=2`。
+> - 建议使用 `pm2` 守护进程常驻运行：`NODE_ENV=production PORT=8000 TRUST_PROXY=loopback pm2 start server.mjs --name xinghai-fm`
 
 ---
 
@@ -133,7 +134,7 @@ docker compose up -d --build
 
 ### 2. 同步拉取最新代码 + 更新容器内 Node.js 小版本（推荐定期执行）
 
-使用 `--pull` 参数重新构建，可在拉取项目代码的同时自动获取 `node:22-alpine` 的最新安全补丁与小版本：
+使用 `--pull` 参数重新构建，可在拉取项目代码的同时自动获取 `node:24-alpine` 的最新安全补丁与小版本：
 
 ```bash
 cd /opt/music
@@ -148,7 +149,7 @@ docker compose up -d
 docker image prune -f
 ```
 
-> 若需要跨大版本升级 Node.js（例如从 Node 22 升级到 Node 24），请先修改 `Dockerfile` 中的 `FROM node:22-alpine`，再执行上述 `docker compose build --pull && docker compose up -d`。
+> 若需要跨大版本升级 Node.js（例如从 Node 24 升级到更高 LTS 版本），请先修改 `Dockerfile` 中的 `FROM node:24-alpine`，再执行上述 `docker compose build --pull && docker compose up -d`。
 
 ### 3. 纯 Node.js + pm2 部署方式的更新命令
 

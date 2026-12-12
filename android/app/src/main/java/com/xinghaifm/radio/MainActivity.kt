@@ -38,6 +38,7 @@ import androidx.compose.material.icons.rounded.Explore
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material.icons.rounded.LightMode
+import androidx.compose.material.icons.rounded.LiveTv
 import androidx.compose.material.icons.rounded.Radio
 import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material.icons.rounded.Tune
@@ -72,6 +73,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.xinghaifm.radio.model.LibrarySubTab
 import com.xinghaifm.radio.model.LocalFolderEntry
 import com.xinghaifm.radio.model.LocalGroupBy
+import com.xinghaifm.radio.model.PlaybackStatus
 import com.xinghaifm.radio.model.ThemePreference
 import com.xinghaifm.radio.ui.AppTab
 import com.xinghaifm.radio.ui.MainViewModel
@@ -85,6 +87,7 @@ import com.xinghaifm.radio.ui.screens.DiscoverTabScreen
 import com.xinghaifm.radio.ui.screens.ExploreTabScreen
 import com.xinghaifm.radio.ui.screens.FavoritesTabScreen
 import com.xinghaifm.radio.ui.screens.LibraryTabScreen
+import com.xinghaifm.radio.ui.screens.TvTabScreen
 import com.xinghaifm.radio.ui.theme.AccentCrimson
 import com.xinghaifm.radio.ui.theme.LocalGlassPalette
 import com.xinghaifm.radio.ui.theme.XinghaiTheme
@@ -245,7 +248,7 @@ private fun XinghaiMainScaffold(
                     backLabel = topBackLabel,
                     onBack = navigateBackAction,
                     onRandomTune = {
-                        if (state.activeTab == AppTab.LIBRARY) {
+                        if (state.activeTab == AppTab.LIBRARY || state.activeTab == AppTab.TV) {
                             viewModel.selectTab(AppTab.DISCOVER)
                         }
                         viewModel.playRandom()
@@ -313,7 +316,7 @@ private fun XinghaiMainScaffold(
                         onCycleLocalSortOrder = viewModel::setLocalSortOrder,
                         onPlayLocalTrack = { track, queue -> viewModel.playTrack(track, queue) },
                         onPlayRandomLocal = viewModel::playRandomLocalTrack,
-                        onConnect = { url, basePath, user, pass, saveCreds, autoConn ->
+                        onConnect = { url, basePath, user, pass, saveCreds, autoConn, allowCleartext ->
                             viewModel.connectWebDav(
                                 serverUrl = url,
                                 basePath = basePath,
@@ -321,6 +324,7 @@ private fun XinghaiMainScaffold(
                                 password = pass,
                                 saveCredentials = saveCreds,
                                 autoConnect = autoConn,
+                                allowCleartextHttp = allowCleartext,
                             )
                         },
                         onConnectSavedProfile = viewModel::connectSavedWebDavProfile,
@@ -333,9 +337,28 @@ private fun XinghaiMainScaffold(
                         onPlayWebDavTrack = viewModel::playWebDavTrack,
                         onRequestTrackCover = viewModel::requestTrackCover,
                     )
+                    AppTab.TV -> TvTabScreen(
+                        state = state,
+                        bottomInsetPadding = listBottomPadding,
+                        onBeforePlayTv = viewModel::pauseForTvPlayback,
+                        onSelectChannel = viewModel::selectTvChannel,
+                        onAddCustomChannel = viewModel::addCustomTvChannel,
+                        onImportM3uText = viewModel::importM3uTvChannels,
+                        onDeleteCustomChannel = viewModel::deleteCustomTvChannel,
+                        onClearCustomChannels = viewModel::clearCustomTvChannels,
+                        onAddSubscription = viewModel::addTvSubscription,
+                        onRefreshSubscription = viewModel::refreshTvSubscription,
+                        onRefreshAllSubscriptions = viewModel::refreshAllTvSubscriptions,
+                        onRefreshDueSubscriptions = viewModel::refreshDueTvSubscriptions,
+                        onUpdateSubscriptionInterval = viewModel::updateTvSubscriptionInterval,
+                        onDeleteSubscription = viewModel::deleteTvSubscription,
+                    )
                 }
 
-                // Floating Glass Bottom Dock (MiniPlayer + 4-Tab Bar)
+                // Floating Glass Bottom Dock (MiniPlayer + 5-Tab Bar)
+                val showMiniPlayer = state.activeTab != AppTab.TV ||
+                    state.status == PlaybackStatus.PLAYING ||
+                    state.status == PlaybackStatus.CONNECTING
                 Column(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
@@ -344,12 +367,14 @@ private fun XinghaiMainScaffold(
                         .padding(horizontal = 12.dp, vertical = 10.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    MiniPlayerBar(
-                        state = state,
-                        onTogglePlayPause = viewModel::togglePlayPause,
-                        onNext = viewModel::playNext,
-                        onOpenNowPlaying = { viewModel.setNowPlayingOpen(true) },
-                    )
+                    if (showMiniPlayer) {
+                        MiniPlayerBar(
+                            state = state,
+                            onTogglePlayPause = viewModel::togglePlayPause,
+                            onNext = viewModel::playNext,
+                            onOpenNowPlaying = { viewModel.setNowPlayingOpen(true) },
+                        )
+                    }
                     FloatingBottomNavBar(
                         activeTab = state.activeTab,
                         onSelectTab = viewModel::selectTab,
@@ -392,6 +417,7 @@ private fun XinghaiMainScaffold(
                 onBoostDbChange = viewModel::setBoostDb,
                 onReplayGainChange = viewModel::setReplayGainEnabled,
                 onFilterShortLocalAudioChange = viewModel::setFilterShortLocalAudio,
+                onPauseAutoExitMinutesChange = viewModel::setPauseAutoExitMinutes,
                 onSetSleepTimer = viewModel::setSleepTimer,
                 onThemePreferenceChange = viewModel::setThemePreference,
                 onGlassOpacityChange = viewModel::setGlassOpacity,
@@ -577,6 +603,7 @@ private fun FloatingBottomNavBar(
                 val icon = when (tab) {
                     AppTab.DISCOVER -> Icons.Rounded.Radio
                     AppTab.EXPLORE -> Icons.Rounded.Explore
+                    AppTab.TV -> Icons.Rounded.LiveTv
                     AppTab.FAVORITES -> Icons.Rounded.Favorite
                     AppTab.LIBRARY -> Icons.Rounded.LibraryMusic
                 }
@@ -599,6 +626,7 @@ private fun FloatingBottomNavBar(
                     Text(
                         text = tab.label,
                         fontSize = 11.sp,
+                        maxLines = 1,
                         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                         color = if (selected) AccentCrimson else glass.textSecondary,
                     )

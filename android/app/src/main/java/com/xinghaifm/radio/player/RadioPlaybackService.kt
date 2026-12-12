@@ -5,6 +5,7 @@ package com.xinghaifm.radio.player
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.media.audiofx.Equalizer
 import android.media.audiofx.LoudnessEnhancer
 import android.net.ConnectivityManager
@@ -39,6 +40,7 @@ import androidx.media3.session.DefaultMediaNotificationProvider
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import androidx.media3.session.SessionCommand
+import androidx.media3.session.SessionError
 import androidx.media3.session.SessionResult
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
@@ -53,6 +55,7 @@ import com.xinghaifm.radio.data.WebDavAuthHolder
 import com.xinghaifm.radio.model.EqPreset
 import com.xinghaifm.radio.model.RadioStation
 import com.xinghaifm.radio.model.SourceMode
+import com.xinghaifm.radio.model.isTrackMode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -114,10 +117,14 @@ object PlaybackBridge {
     @Volatile
     var activeReplayGainTrackId: String? = null
 
+    @Volatile
+    var pauseAutoExitMinutes: Int = PreferencesStore.DEFAULT_PAUSE_AUTO_EXIT_MINUTES
+
     val trackReplayGainCache: ConcurrentHashMap<String, Float> = ConcurrentHashMap()
 
     val radioRecoveryState = MutableStateFlow(ServiceRadioRecoveryState())
     val sleepTimerState = MutableStateFlow(ServiceSleepTimerState())
+    val pauseExitSecondsLeft = MutableStateFlow<Int?>(null)
 
     fun cacheTrackReplayGain(trackId: String, db: Float) {
         if (trackReplayGainCache.size >= 1024 && !trackReplayGainCache.containsKey(trackId)) {
@@ -233,9 +240,14 @@ class RadioPlaybackService : MediaSessionService() {
     private var radioReconnectJob: Job? = null
     private var sleepTimerJob: Job? = null
     private var sleepTargetElapsedMs: Long = 0L
+    private var pauseExitJob: Job? = null
+    private var pauseExitTargetElapsedMs: Long = 0L
+    private var hasEverStartedPlayback = false
 
     override fun onCreate() {
         super.onCreate()
+        PlaybackBridge.pauseAutoExitMinutes = prefsStore.loadPauseAutoExitMinutes()
+        PlaybackBridge.pauseExitSecondsLeft.value = null
 
         initPowerAndWifiLocks()
         registerConnectivityWatcher()
@@ -333,6 +345,7 @@ class RadioPlaybackService : MediaSessionService() {
                         behindLiveWindowRetries = 0
                         activeAttemptIndex = resolveAttemptIndex(mediaItem)
                         if (player.playWhenReady) {
+                            hasEverStartedPlayback = true
                             serviceWantsPlayback = true
                             PlaybackBridge.serviceWantsRadioPlayback = true
                             scheduleServiceRadioTimeout(player, mediaItem.mediaId, activeAttemptIndex)
@@ -341,13 +354,16 @@ class RadioPlaybackService : MediaSessionService() {
                 }
                 applyEffectiveVolume(player)
                 syncLocksForPlayer(player)
+                syncPauseAutoExitTimer(player)
             }
 
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
                 if (internalPlayerTransition) return
                 if (playWhenReady) {
+                    hasEverStartedPlayback = true
                     serviceWantsPlayback = true
                     PlaybackBridge.serviceWantsRadioPlayback = !PlaybackBridge.isTrackQueueActive
+                    cancelPauseAutoExitTimer()
                     if (!PlaybackBridge.isTrackQueueActive) {
                         if (PlaybackBridge.radioRecoveryState.value.terminalFailed) {
                             reconnectCount = 0
@@ -370,12 +386,15 @@ class RadioPlaybackService : MediaSessionService() {
                     serviceWantsPlayback = false
                     PlaybackBridge.serviceWantsRadioPlayback = false
                     cancelRadioRecovery(clearState = true)
+                    saveTrackPositionSnapshotIfNeeded(player)
                 }
                 syncLocksForPlayer(player)
+                syncPauseAutoExitTimer(player)
             }
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 if (isPlaying) {
+                    hasEverStartedPlayback = true
                     reconnectCount = 0
                     behindLiveWindowRetries = 0
                     waitingForNetworkRestore = false
@@ -383,11 +402,13 @@ class RadioPlaybackService : MediaSessionService() {
                     radioAttemptToken++
                     radioConnectTimeoutJob?.cancel()
                     radioReconnectJob?.cancel()
+                    cancelPauseAutoExitTimer()
                     if (!PlaybackBridge.isTrackQueueActive) {
                         PlaybackBridge.clearRadioRecoveryState()
                     }
                 }
                 syncLocksForPlayer(player)
+                syncPauseAutoExitTimer(player)
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
@@ -432,6 +453,7 @@ class RadioPlaybackService : MediaSessionService() {
                     else -> Unit
                 }
                 syncLocksForPlayer(player)
+                syncPauseAutoExitTimer(player)
             }
 
             override fun onPlaybackSuppressionReasonChanged(playbackSuppressionReason: Int) {
@@ -455,12 +477,14 @@ class RadioPlaybackService : MediaSessionService() {
                 if (internalPlayerTransition) return
                 if (!serviceWantsPlayback && !player.playWhenReady) {
                     updatePlaybackLocks(keepCpu = false, keepWifi = false)
+                    syncPauseAutoExitTimer(player)
                     return
                 }
                 if (PlaybackBridge.isTrackQueueActive) {
                     serviceWantsPlayback = false
                     PlaybackBridge.serviceWantsRadioPlayback = false
                     updatePlaybackLocks(keepCpu = false, keepWifi = false)
+                    syncPauseAutoExitTimer(player)
                     return
                 }
                 val stationId = player.currentMediaItem?.mediaId ?: return
@@ -581,13 +605,22 @@ class RadioPlaybackService : MediaSessionService() {
                 session: MediaSession,
                 controller: MediaSession.ControllerInfo,
             ): MediaSession.ConnectionResult {
-                val sessionCommands = MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS
-                    .buildUpon()
-                    .add(SessionCommand(CMD_UPDATE_DSP, Bundle.EMPTY))
-                    .add(SessionCommand(CMD_UPDATE_VOLUME, Bundle.EMPTY))
-                    .add(SessionCommand(CMD_CANCEL_RADIO_RECOVERY, Bundle.EMPTY))
-                    .add(SessionCommand(CMD_SET_SLEEP_TIMER, Bundle.EMPTY))
-                    .build()
+                val isSelf = controller.packageName == packageName
+                if (!isSelf && !isTrustedSystemMediaController(controller)) {
+                    return MediaSession.ConnectionResult.reject()
+                }
+                val sessionCommands = if (isSelf) {
+                    MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS
+                        .buildUpon()
+                        .add(SessionCommand(CMD_UPDATE_DSP, Bundle.EMPTY))
+                        .add(SessionCommand(CMD_UPDATE_VOLUME, Bundle.EMPTY))
+                        .add(SessionCommand(CMD_CANCEL_RADIO_RECOVERY, Bundle.EMPTY))
+                        .add(SessionCommand(CMD_SET_SLEEP_TIMER, Bundle.EMPTY))
+                        .add(SessionCommand(CMD_UPDATE_PAUSE_EXIT, Bundle.EMPTY))
+                        .build()
+                } else {
+                    MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS
+                }
                 return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
                     .setAvailableSessionCommands(sessionCommands)
                     .build()
@@ -599,6 +632,9 @@ class RadioPlaybackService : MediaSessionService() {
                 customCommand: SessionCommand,
                 args: Bundle,
             ): ListenableFuture<SessionResult> {
+                if (controller.packageName != packageName) {
+                    return Futures.immediateFuture(SessionResult(SessionError.ERROR_PERMISSION_DENIED))
+                }
                 when (customCommand.customAction) {
                     CMD_UPDATE_DSP -> {
                         applyDspSettings()
@@ -613,11 +649,21 @@ class RadioPlaybackService : MediaSessionService() {
                         PlaybackBridge.serviceWantsRadioPlayback = false
                         cancelRadioRecovery(clearState = true)
                         updatePlaybackLocks(keepCpu = false, keepWifi = false)
+                        exoPlayer?.let { syncPauseAutoExitTimer(it) }
                         return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
                     }
                     CMD_SET_SLEEP_TIMER -> {
                         val minutes = args.getInt(EXTRA_SLEEP_MINUTES, 0)
                         setSleepTimerInService(if (minutes > 0) minutes else null)
+                        return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+                    }
+                    CMD_UPDATE_PAUSE_EXIT -> {
+                        val minutes = args.getInt(
+                            EXTRA_PAUSE_EXIT_MINUTES,
+                            PreferencesStore.DEFAULT_PAUSE_AUTO_EXIT_MINUTES,
+                        ).coerceIn(0, 240)
+                        PlaybackBridge.pauseAutoExitMinutes = minutes
+                        exoPlayer?.let { syncPauseAutoExitTimer(it, resetTimer = true) }
                         return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
                     }
                 }
@@ -1005,7 +1051,103 @@ class RadioPlaybackService : MediaSessionService() {
             cancelRadioRecovery(clearState = true)
             exoPlayer?.pause()
             updatePlaybackLocks(keepCpu = false, keepWifi = false)
+            exoPlayer?.let { syncPauseAutoExitTimer(it, resetTimer = true) }
         }
+    }
+
+    private fun isPlaybackActivelyRunningOrRecovering(player: ExoPlayer): Boolean {
+        val activeRadioRecovery = !PlaybackBridge.isTrackQueueActive &&
+            serviceWantsPlayback &&
+            (radioReconnectJob?.isActive == true || radioConnectTimeoutJob?.isActive == true || waitingForNetworkRestore)
+        return player.isPlaying ||
+            (player.playWhenReady && serviceWantsPlayback) ||
+            activeRadioRecovery
+    }
+
+    private fun saveTrackPositionSnapshotIfNeeded(player: ExoPlayer) {
+        if (!PlaybackBridge.isTrackQueueActive || player.mediaItemCount == 0) return
+        val pos = player.currentPosition.coerceAtLeast(0L)
+        prefsStore.loadResumeSnapshot()?.let { snap ->
+            if (snap.sourceMode.isTrackMode && snap.track != null) {
+                prefsStore.saveResumeSnapshot(snap.copy(positionMs = pos))
+            }
+        }
+    }
+
+    private fun cancelPauseAutoExitTimer() {
+        pauseExitJob?.cancel()
+        pauseExitJob = null
+        pauseExitTargetElapsedMs = 0L
+        PlaybackBridge.pauseExitSecondsLeft.value = null
+    }
+
+    private fun syncPauseAutoExitTimer(player: ExoPlayer, resetTimer: Boolean = false) {
+        val timeoutMinutes = PlaybackBridge.pauseAutoExitMinutes
+        if (!hasEverStartedPlayback || timeoutMinutes <= 0 || isPlaybackActivelyRunningOrRecovering(player)) {
+            cancelPauseAutoExitTimer()
+            return
+        }
+        if (pauseExitJob?.isActive == true && !resetTimer) {
+            return
+        }
+        pauseExitJob?.cancel()
+        val clampedMins = timeoutMinutes.coerceIn(1, 240)
+        pauseExitTargetElapsedMs = SystemClock.elapsedRealtime() + clampedMins * 60_000L
+        PlaybackBridge.pauseExitSecondsLeft.value = clampedMins * 60
+        pauseExitJob = serviceScope.launch {
+            while (true) {
+                val activePlayer = exoPlayer ?: return@launch
+                if (PlaybackBridge.pauseAutoExitMinutes <= 0 || isPlaybackActivelyRunningOrRecovering(activePlayer)) {
+                    cancelPauseAutoExitTimer()
+                    return@launch
+                }
+                val remainingMs = pauseExitTargetElapsedMs - SystemClock.elapsedRealtime()
+                if (remainingMs <= 0L) break
+                val remainingSec = ((remainingMs + 999L) / 1000L).toInt().coerceAtLeast(1)
+                PlaybackBridge.pauseExitSecondsLeft.value = remainingSec
+                delay(minOf(1000L, remainingMs))
+            }
+            performPauseAutoExit()
+        }
+    }
+
+    private fun performPauseAutoExit() {
+        val player = exoPlayer ?: return
+        if (PlaybackBridge.pauseAutoExitMinutes <= 0 || isPlaybackActivelyRunningOrRecovering(player)) {
+            cancelPauseAutoExitTimer()
+            return
+        }
+        saveTrackPositionSnapshotIfNeeded(player)
+        cancelPauseAutoExitTimer()
+        serviceWantsPlayback = false
+        PlaybackBridge.serviceWantsRadioPlayback = false
+        cancelRadioRecovery(clearState = true)
+        sleepTimerJob?.cancel()
+        sleepTimerJob = null
+        sleepTargetElapsedMs = 0L
+        PlaybackBridge.sleepTimerState.value = ServiceSleepTimerState()
+        updatePlaybackLocks(keepCpu = false, keepWifi = false)
+
+        internalPlayerTransition = true
+        try {
+            runCatching {
+                player.stop()
+                player.clearMediaItems()
+            }
+        } finally {
+            internalPlayerTransition = false
+        }
+        runCatching {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        }
+        releaseAudioEffects()
+        mediaSession?.run {
+            runCatching { release() }
+            mediaSession = null
+        }
+        runCatching { player.release() }
+        exoPlayer = null
+        stopSelf()
     }
 
     private fun computeTargetVolume(): Float {
@@ -1149,6 +1291,17 @@ class RadioPlaybackService : MediaSessionService() {
         }
     }
 
+    private fun isTrustedSystemMediaController(controller: MediaSession.ControllerInfo): Boolean {
+        if (controller.isTrusted) return true
+        val pkg = controller.packageName
+        if (pkg !in TRUSTED_SYSTEM_MEDIA_PACKAGES) return false
+        return runCatching {
+            val info = packageManager.getApplicationInfo(pkg, 0)
+            (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0 ||
+                (info.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0
+        }.getOrDefault(false)
+    }
+
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? =
         mediaSession
 
@@ -1165,6 +1318,7 @@ class RadioPlaybackService : MediaSessionService() {
     override fun onDestroy() {
         unregisterConnectivityWatcher()
         cancelRadioRecovery(clearState = false)
+        cancelPauseAutoExitTimer()
         sleepTimerJob?.cancel()
         sleepTimerJob = null
         PlaybackBridge.serviceWantsRadioPlayback = false
@@ -1188,6 +1342,18 @@ class RadioPlaybackService : MediaSessionService() {
         const val CMD_CANCEL_RADIO_RECOVERY = "com.xinghaifm.radio.CANCEL_RADIO_RECOVERY"
         const val CMD_SET_SLEEP_TIMER = "com.xinghaifm.radio.SET_SLEEP_TIMER"
         const val EXTRA_SLEEP_MINUTES = "sleep_minutes"
+        const val CMD_UPDATE_PAUSE_EXIT = "com.xinghaifm.radio.UPDATE_PAUSE_EXIT"
+        const val EXTRA_PAUSE_EXIT_MINUTES = "pause_exit_minutes"
+
+        private val TRUSTED_SYSTEM_MEDIA_PACKAGES = setOf(
+            "android",
+            "com.android.systemui",
+            "com.android.bluetooth",
+            "com.google.android.bluetooth",
+            "com.google.android.projection.gearhead",
+            "com.android.car.media",
+            "com.google.android.car.media",
+        )
 
         private const val RADIO_PRIMARY_FAILOVER_MS = 12_000L
         private const val RADIO_CONNECT_TIMEOUT_MS = 16_000L
