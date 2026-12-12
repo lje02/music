@@ -951,6 +951,12 @@ export async function handleWebDavStream(req: Request, res: Response): Promise<v
   const resetIdleTimer = () => {
     clearIdleTimer();
     idleTimer = setTimeout(() => {
+      // 客户端暂停/缓冲已满时，res 因背压停止消费，上游自然不再产生 data；
+      // 这种情况不是上游卡死，不能中断，继续等待客户端恢复读取。
+      if (res.writableNeedDrain) {
+        resetIdleTimer();
+        return;
+      }
       controller.abort();
       nodeStream?.destroy(new Error('WebDAV stream idle timeout'));
     }, 45000);
@@ -1047,6 +1053,7 @@ export async function handleWebDavStream(req: Request, res: Response): Promise<v
     );
     resetIdleTimer();
     nodeStream.on('data', resetIdleTimer);
+    res.on('drain', resetIdleTimer);
     nodeStream.on('error', () => {
       clearIdleTimer();
       closeAgent?.();
