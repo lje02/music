@@ -31,6 +31,7 @@ import { SpectrumVisualizer } from './components/SpectrumVisualizer.tsx';
 import { StationArtwork } from './components/StationArtwork.tsx';
 import { StationDetailDrawer } from './components/StationDetailDrawer.tsx';
 import { type NavSection, TopBar } from './components/TopBar.tsx';
+import { TvSection } from './components/TvSection.tsx';
 import { useRadioPlayer } from './hooks/useRadioPlayer.ts';
 import { useTheme } from './hooks/useTheme.ts';
 import type {
@@ -226,7 +227,7 @@ export default function App() {
 
   const handleSelectNav = (section: NavSection) => {
     setActiveNav(section);
-    if (section === 'library' || section === 'discover') {
+    if (section === 'library' || section === 'discover' || section === 'tv') {
       window.scrollTo({ top: 0, behavior: 'smooth' });
       return;
     }
@@ -510,7 +511,7 @@ export default function App() {
         onToggleTheme={toggleTheme}
         onSelectNav={handleSelectNav}
         onRandomTune={() => {
-          if (activeNav === 'library') setActiveNav('discover');
+          if (activeNav === 'library' || activeNav === 'tv') setActiveNav('discover');
           player.playRandom();
         }}
         onOpenSettings={() => setSettingsOpen(true)}
@@ -518,7 +519,14 @@ export default function App() {
       <OfflineIndicator />
 
       <main className="mx-auto max-w-[1280px] px-4 sm:px-6">
-        {activeNav === 'library' ? (
+        {activeNav === 'tv' ? (
+          <TvSection
+            externalAudioPlaying={
+              player.status === 'playing' || player.status === 'connecting'
+            }
+            onBeforePlayTv={player.pauseForExternalMedia}
+          />
+        ) : activeNav === 'library' ? (
           <>
             <div className="hidden items-center justify-end pt-6 md:flex">
               <button
@@ -1843,6 +1851,13 @@ export default function App() {
                 className="hover:text-[#18191C] dark:hover:text-[#D1D5DB]"
               >
                 欧美
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSelectNav('tv')}
+                className="hover:text-[#18191C] dark:hover:text-[#D1D5DB]"
+              >
+                华语电视
               </button>
               <button
                 type="button"

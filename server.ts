@@ -306,20 +306,20 @@ async function createServer() {
   });
   const streamLimiter = createRateLimiter({
     windowMs: 60_000,
-    max: 60,
+    max: 150,
     message: '音频流请求过于频繁，请稍后再试',
   });
   const hlsLimiter = createRateLimiter({
     windowMs: 60_000,
-    max: 360,
+    max: 800,
     message: 'HLS 分片请求过于频繁，请稍后再试',
   });
   const streamConcurrencyGuard = limitConcurrentConnections(
-    8,
+    20,
     '当前并发音频流数量已达上限，请关闭多余播放窗口后重试'
   );
   const hlsConcurrencyGuard = limitConcurrentConnections(
-    16,
+    32,
     '当前并发 HLS 请求已达上限，请稍后重试'
   );
 
@@ -647,6 +647,81 @@ async function createServer() {
 
   app.head('/api/hls', hlsLimiter, hlsConcurrencyGuard, handleHlsProxy);
   app.get('/api/hls', hlsLimiter, hlsConcurrencyGuard, handleHlsProxy);
+
+  const m3uFetchLimiter = createRateLimiter({
+    windowMs: 60_000,
+    max: 24,
+    message: 'M3U 订阅拉取过于频繁，请稍后再试',
+  });
+
+  app.post('/api/tv/fetch-m3u', m3uFetchLimiter, async (req, res) => {
+    const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+    if (!rawUrl || !isSafePublicUrl(rawUrl)) {
+      res.status(400).json({ error: '请输入有效的公开 http:// 或 https:// 订阅地址' });
+      return;
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 12_000);
+    let closeAgent: (() => void) | null = null;
+    try {
+      const result = await fetchWithPinnedSsrf(rawUrl, {
+        method: 'GET',
+        signal: controller.signal,
+        headers: {
+          'User-Agent': 'XinghaiFM/1.0',
+          Accept: '*/*',
+        },
+        label: 'M3U 订阅源',
+        maxRedirects: 5,
+      });
+      closeAgent = result.closeAgent;
+      const upstream = result.response;
+      if (!upstream.ok || !upstream.body) {
+        await upstream.body?.cancel().catch(() => {});
+        res.status(502).json({ error: `订阅源返回 HTTP ${upstream.status}` });
+        return;
+      }
+
+      const contentLengthHeader = upstream.headers.get('content-length');
+      if (contentLengthHeader && Number(contentLengthHeader) > 3 * 1024 * 1024) {
+        await upstream.body.cancel().catch(() => {});
+        res.status(413).json({ error: 'M3U 订阅文件超过 3 MB 大小限制' });
+        return;
+      }
+
+      const reader = upstream.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let totalBytes = 0;
+      const maxBytes = 3 * 1024 * 1024;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          totalBytes += value.byteLength;
+          if (totalBytes > maxBytes) {
+            await reader.cancel().catch(() => {});
+            res.status(413).json({ error: 'M3U 订阅文件超过 3 MB 大小限制' });
+            return;
+          }
+          chunks.push(value);
+        }
+      }
+
+      const merged = Buffer.concat(chunks.map((c) => Buffer.from(c)));
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        text: merged.toString('utf8'),
+        finalUrl: result.finalUrl,
+        fetchedAt: Date.now(),
+      });
+    } catch {
+      res.status(504).json({ error: '拉取 M3U 订阅超时或地址不可达' });
+    } finally {
+      clearTimeout(timer);
+      closeAgent?.();
+    }
+  });
 
   const httpServer = http.createServer(app);
   // Node 18+ defaults requestTimeout to 300s (5 minutes), which would abort long-lived

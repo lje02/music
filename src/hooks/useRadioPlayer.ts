@@ -2056,6 +2056,18 @@ export function useRadioPlayer(
     webdavSessionId,
   ]);
 
+  const pauseForExternalMedia = useCallback(() => {
+    const activeAudio = getActiveAudio();
+    if (status === 'playing' || status === 'connecting' || isReconnecting) {
+      wantsPlaybackRef.current = false;
+      interruptedByOfflineRef.current = false;
+      clearReconnectState();
+      activeAudio?.pause();
+      setStatus('paused');
+      setErrorMessage(null);
+    }
+  }, [clearReconnectState, getActiveAudio, isReconnecting, status]);
+
   const playNext = useCallback(() => {
     autoSwitchedForBgRef.current = false;
     unlockDspSync();
@@ -2395,6 +2407,7 @@ export function useRadioPlayer(
     playStation,
     playWebDavTrack,
     clearWebDavPlayback,
+    pauseForExternalMedia,
     togglePlayPause,
     playNext,
     playPrev,

@@ -15,6 +15,7 @@ import {
   Radio,
   SkipBack,
   SkipForward,
+  Tv,
   Volume2,
   VolumeX,
 } from 'lucide-react';
@@ -238,6 +239,12 @@ export function PlayerBar({
       Icon: Compass,
     },
     {
+      id: 'tv',
+      label: '电视',
+      isActive: activeNav === 'tv',
+      Icon: Tv,
+    },
+    {
       id: 'favorites',
       label: '收藏',
       isActive: activeNav === 'favorites',
@@ -251,13 +258,16 @@ export function PlayerBar({
     },
   ];
 
+  const showMiniPlayerRow =
+    hasMedia && (activeNav !== 'tv' || isPlaying || isConnecting);
+
   return (
     <div
       role="region"
       aria-label="电台与曲库播放控制栏"
       className="ios-glass-dock fixed inset-x-0 bottom-0 z-40 pb-[env(safe-area-inset-bottom)] md:inset-x-auto md:bottom-4 md:left-1/2 md:w-[calc(100%-3rem)] md:max-w-[1232px] md:-translate-x-1/2 md:rounded-3xl md:border md:border-white/75 md:pb-0 md:shadow-[0_20px_50px_-14px_rgba(15,23,42,0.2)] md:dark:border-white/15 md:dark:shadow-[0_24px_56px_-12px_rgba(0,0,0,0.82)]"
     >
-      {isWebDav && (
+      {isWebDav && showMiniPlayerRow && (
         <WebDavProgressBars
           subscribeProgress={subscribeProgress}
           getProgressSnapshot={getProgressSnapshot}
@@ -266,7 +276,7 @@ export function PlayerBar({
       )}
 
       {/* Compact Mini-Player Row (48px height on mobile, floating glass dock on desktop) */}
-      {hasMedia && (
+      {showMiniPlayerRow && (
         <div className="mx-auto flex h-12 items-center justify-between gap-2 px-3 md:h-auto md:gap-4 md:px-5 md:py-2.5">
           {/* Left: Tapping identity expands Full-Screen Player Sheet on mobile */}
           <button
@@ -544,10 +554,10 @@ export function PlayerBar({
         </div>
       )}
 
-      {/* Mobile Native 4-Tab Bottom Navigation Bar (48px height, <=15% total sticky height) */}
+      {/* Mobile Native 5-Tab Bottom Navigation Bar (48px height, <=15% total sticky height) */}
       <nav
         aria-label="底部主导航"
-        className="grid h-12 grid-cols-4 items-center border-t border-black/[0.06] dark:border-white/[0.08] md:hidden"
+        className="grid h-12 grid-cols-5 items-center border-t border-black/[0.06] dark:border-white/[0.08] md:hidden"
       >
         {mobileTabs.map(({ id, label, isActive, Icon }) => (
           <button
@@ -564,7 +574,7 @@ export function PlayerBar({
             {isActive && (
               <span
                 aria-hidden="true"
-                className="absolute inset-x-3 inset-y-1 -z-10 rounded-2xl bg-[#E13B2B]/10 dark:bg-[#E13B2B]/15"
+                className="absolute inset-x-2 inset-y-1 -z-10 rounded-2xl bg-[#E13B2B]/10 dark:bg-[#E13B2B]/15"
               />
             )}
             <Icon className="h-[19px] w-[19px]" strokeWidth={isActive ? 2.25 : 1.75} aria-hidden="true" />

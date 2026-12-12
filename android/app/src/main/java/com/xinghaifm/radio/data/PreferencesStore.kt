@@ -11,6 +11,8 @@ import com.xinghaifm.radio.model.ThemePreference
 import com.xinghaifm.radio.model.TrackPlayMode
 import com.xinghaifm.radio.model.TrackSortOrder
 import com.xinghaifm.radio.model.TrackSource
+import com.xinghaifm.radio.model.TvChannel
+import com.xinghaifm.radio.model.TvM3uSubscription
 import com.xinghaifm.radio.player.PlaybackCacheManager
 import org.json.JSONArray
 import org.json.JSONObject
@@ -310,6 +312,108 @@ class PreferencesStore(context: Context) {
             .apply()
     }
 
+    fun loadLastTvChannelId(): String? = prefs.getString(KEY_LAST_TV_CHANNEL, null)
+
+    fun saveLastTvChannelId(id: String) {
+        prefs.edit().putString(KEY_LAST_TV_CHANNEL, id).apply()
+    }
+
+    fun loadCustomTvChannels(): List<TvChannel> {
+        val raw = prefs.getString(KEY_CUSTOM_TV_CHANNELS, null) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val id = obj.optString("id").trim()
+                    val name = obj.optString("name").trim()
+                    val url = M3uParser.normalizeHttpUrl(obj.optString("streamUrl")) ?: continue
+                    if (id.isEmpty() || name.isEmpty()) continue
+                    add(
+                        TvChannel(
+                            id = id,
+                            name = name,
+                            subtitle = obj.optString("subtitle", "用户自定义源"),
+                            category = "自定义源",
+                            region = obj.optString("region", "自定义"),
+                            language = obj.optString("language", "中文 / 自选"),
+                            resolution = obj.optString("resolution", "HLS"),
+                            streamUrl = url,
+                            description = obj.optString("description", ""),
+                            isCustom = true,
+                            subscriptionId = obj.optString("subscriptionId").takeIf { it.isNotBlank() },
+                        )
+                    )
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    fun saveCustomTvChannels(channels: List<TvChannel>) {
+        val arr = JSONArray()
+        channels.forEach { ch ->
+            arr.put(
+                JSONObject().apply {
+                    put("id", ch.id)
+                    put("name", ch.name)
+                    put("subtitle", ch.subtitle)
+                    put("region", ch.region)
+                    put("language", ch.language)
+                    put("resolution", ch.resolution)
+                    put("streamUrl", ch.streamUrl)
+                    put("description", ch.description)
+                    ch.subscriptionId?.let { put("subscriptionId", it) }
+                }
+            )
+        }
+        prefs.edit().putString(KEY_CUSTOM_TV_CHANNELS, arr.toString()).apply()
+    }
+
+    fun loadTvSubscriptions(): List<TvM3uSubscription> {
+        val raw = prefs.getString(KEY_TV_SUBSCRIPTIONS, null) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val id = obj.optString("id").trim()
+                    val name = obj.optString("name").trim()
+                    val url = M3uParser.normalizeHttpUrl(obj.optString("url")) ?: continue
+                    if (id.isEmpty() || name.isEmpty()) continue
+                    add(
+                        TvM3uSubscription(
+                            id = id,
+                            name = name,
+                            url = url,
+                            refreshIntervalHours = obj.optInt("refreshIntervalHours", 2).coerceIn(0, 168),
+                            lastUpdatedAt = obj.optLong("lastUpdatedAt", 0L).coerceAtLeast(0L),
+                            channelCount = obj.optInt("channelCount", 0).coerceAtLeast(0),
+                            lastError = obj.optString("lastError").takeIf { it.isNotBlank() },
+                        )
+                    )
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    fun saveTvSubscriptions(subscriptions: List<TvM3uSubscription>) {
+        val arr = JSONArray()
+        subscriptions.forEach { sub ->
+            arr.put(
+                JSONObject().apply {
+                    put("id", sub.id)
+                    put("name", sub.name)
+                    put("url", sub.url)
+                    put("refreshIntervalHours", sub.refreshIntervalHours)
+                    put("lastUpdatedAt", sub.lastUpdatedAt)
+                    put("channelCount", sub.channelCount)
+                    sub.lastError?.let { put("lastError", it) }
+                }
+            )
+        }
+        prefs.edit().putString(KEY_TV_SUBSCRIPTIONS, arr.toString()).apply()
+    }
+
     companion object {
         private const val KEY_FAVORITES = "favorites"
         private const val KEY_RECENT = "recent_ids"
@@ -336,5 +440,8 @@ class PreferencesStore(context: Context) {
         private const val KEY_WEBDAV_URL = "webdav_url"
         private const val KEY_WEBDAV_BASE_PATH = "webdav_base_path"
         private const val KEY_WEBDAV_USER = "webdav_user"
+        private const val KEY_LAST_TV_CHANNEL = "last_tv_channel_id"
+        private const val KEY_CUSTOM_TV_CHANNELS = "custom_tv_channels"
+        private const val KEY_TV_SUBSCRIPTIONS = "tv_m3u_subscriptions"
     }
 }

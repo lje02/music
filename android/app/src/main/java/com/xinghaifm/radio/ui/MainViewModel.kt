@@ -23,11 +23,13 @@ import com.google.common.util.concurrent.ListenableFuture
 import com.xinghaifm.radio.data.AudioTagAndLyricsHelper
 import com.xinghaifm.radio.data.CoverCacheManager
 import com.xinghaifm.radio.data.LocalMusicScanner
+import com.xinghaifm.radio.data.M3uParser
 import com.xinghaifm.radio.data.PlaybackResumeSnapshot
 import com.xinghaifm.radio.data.PreferencesStore
 import com.xinghaifm.radio.data.SecureCredentialStore
 import com.xinghaifm.radio.data.StationCatalog
 import com.xinghaifm.radio.data.TrackCoverManager
+import com.xinghaifm.radio.data.TvChannelCatalog
 import com.xinghaifm.radio.data.WebDavAuthHolder
 import com.xinghaifm.radio.data.WebDavClient
 import com.xinghaifm.radio.data.trackCoverCacheKey
@@ -48,6 +50,8 @@ import com.xinghaifm.radio.model.ThemePreference
 import com.xinghaifm.radio.model.TrackPlayMode
 import com.xinghaifm.radio.model.TrackSortOrder
 import com.xinghaifm.radio.model.TrackSource
+import com.xinghaifm.radio.model.TvChannel
+import com.xinghaifm.radio.model.TvM3uSubscription
 import com.xinghaifm.radio.model.WebDavConnection
 import com.xinghaifm.radio.model.WebDavEntry
 import com.xinghaifm.radio.model.isTrackMode
@@ -65,11 +69,16 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.io.ByteArrayOutputStream
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 
 enum class AppTab(val label: String) {
     DISCOVER("电台"),
     EXPLORE("频道"),
+    TV("电视"),
     FAVORITES("收藏"),
     LIBRARY("曲库"),
 }
@@ -158,7 +167,15 @@ data class RadioUiState(
     val mediaCacheMaxBytes: Long = PlaybackCacheManager.DEFAULT_MAX_CACHE_BYTES,
     val mediaCacheActiveMaxBytes: Long = PlaybackCacheManager.DEFAULT_MAX_CACHE_BYTES,
     val mediaCacheEntryCount: Int = 0,
+    // Live TV state
+    val customTvChannels: List<TvChannel> = emptyList(),
+    val tvSubscriptions: List<TvM3uSubscription> = emptyList(),
+    val tvRefreshingSubIds: Set<String> = emptySet(),
+    val currentTvChannel: TvChannel? = TvChannelCatalog.curatedChannels.firstOrNull(),
+    val tvPauseSignal: Long = 0L,
 ) {
+    val allTvChannels: List<TvChannel>
+        get() = customTvChannels + TvChannelCatalog.curatedChannels
     val filteredStations: List<RadioStation>
         get() {
             val q = searchQuery.trim().lowercase()
@@ -276,6 +293,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val tagHelper = AudioTagAndLyricsHelper(application)
     private val trackCoverSemaphore = Semaphore(3)
     private val inFlightTrackCoverKeys = ConcurrentHashMap.newKeySet<String>()
+    private val tvHttpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .build()
+    }
 
     private val _uiState = MutableStateFlow(buildInitialState())
     val uiState: StateFlow<RadioUiState> = _uiState.asStateFlow()
@@ -306,6 +331,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val initialMode = snapshot?.sourceMode ?: SourceMode.RADIO
         val restoredTrack = if (initialMode.isTrackMode) snapshot?.track else null
         val restoredPos = if (initialMode.isTrackMode && restoredTrack != null) snapshot?.positionMs ?: 0L else 0L
+
+        val customTv = prefs.loadCustomTvChannels()
+        val combinedTv = customTv + TvChannelCatalog.curatedChannels
+        val lastTv = prefs.loadLastTvChannelId()
+            ?.let { id -> combinedTv.find { it.id == id } }
+            ?: combinedTv.firstOrNull()
 
         return RadioUiState(
             currentStation = snapshot?.stationId
@@ -343,6 +374,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             webdavSavedUrl = prefs.loadLastWebDavUrl(),
             webdavSavedPath = prefs.loadLastWebDavPath(),
             webdavSavedUser = prefs.loadLastWebDavUsername(),
+            customTvChannels = customTv,
+            tvSubscriptions = prefs.loadTvSubscriptions(),
+            currentTvChannel = lastTv,
         )
     }
 
@@ -643,6 +677,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             syncOnControllerAttached(ctrl)
         }
         refreshMediaCacheStats()
+        if (_uiState.value.activeTab == AppTab.TV) {
+            refreshDueTvSubscriptions()
+        }
     }
 
     private fun connectMediaController(force: Boolean = false) {
@@ -1086,6 +1123,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 isReconnecting = false,
                 reconnectSecondsLeft = 0,
                 recentIds = updatedRecents,
+                tvPauseSignal = it.tvPauseSignal + 1L,
             )
         }
         saveCurrentResumeSnapshot(0L)
@@ -1192,6 +1230,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 status = PlaybackStatus.CONNECTING,
                 errorMessage = null,
                 isReconnecting = false,
+                tvPauseSignal = it.tvPauseSignal + 1L,
             )
         }
         saveCurrentResumeSnapshot(startPositionMs)
@@ -1554,6 +1593,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             } else {
                 pausedAtMs = 0L
+                _uiState.update { it.copy(tvPauseSignal = it.tvPauseSignal + 1L) }
                 ctrl.play()
             }
         } else {
@@ -1570,6 +1610,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } else {
                 wantsPlayback = true
                 pausedAtMs = 0L
+                _uiState.update { it.copy(tvPauseSignal = it.tvPauseSignal + 1L) }
                 ctrl.play()
             }
         }
@@ -1780,6 +1821,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun selectTab(tab: AppTab) {
         _uiState.update { it.copy(activeTab = tab) }
+        if (tab == AppTab.TV) {
+            refreshDueTvSubscriptions()
+        }
     }
 
     fun setRegionFilter(region: RegionCode) {
@@ -2338,6 +2382,278 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun pauseForTvPlayback() {
+        val state = _uiState.value
+        if (state.status == PlaybackStatus.PLAYING || state.status == PlaybackStatus.CONNECTING || state.isReconnecting) {
+            pausePlayback()
+        }
+    }
+
+    fun selectTvChannel(channel: TvChannel) {
+        prefs.saveLastTvChannelId(channel.id)
+        _uiState.update { it.copy(currentTvChannel = channel) }
+    }
+
+    fun addCustomTvChannel(name: String, rawUrl: String): TvChannel? {
+        val channel = M3uParser.createCustomChannel(name, rawUrl) ?: return null
+        val next = listOf(channel) + _uiState.value.customTvChannels.filter { it.streamUrl != channel.streamUrl }
+        prefs.saveCustomTvChannels(next)
+        prefs.saveLastTvChannelId(channel.id)
+        _uiState.update {
+            it.copy(
+                customTvChannels = next,
+                currentTvChannel = channel,
+            )
+        }
+        return channel
+    }
+
+    fun importM3uTvChannels(rawText: String): Int {
+        val parsed = M3uParser.parseM3uText(rawText)
+        if (parsed.isEmpty()) return 0
+        val existingUrls = _uiState.value.customTvChannels.mapTo(mutableSetOf()) { it.streamUrl }
+        val added = parsed.filter { it.streamUrl !in existingUrls }
+        if (added.isEmpty()) return 0
+        val next = added + _uiState.value.customTvChannels
+        prefs.saveCustomTvChannels(next)
+        _uiState.update {
+            it.copy(
+                customTvChannels = next,
+                currentTvChannel = it.currentTvChannel ?: added.firstOrNull(),
+            )
+        }
+        return added.size
+    }
+
+    fun deleteCustomTvChannel(channelId: String) {
+        val next = _uiState.value.customTvChannels.filterNot { it.id == channelId }
+        prefs.saveCustomTvChannels(next)
+        _uiState.update { state ->
+            val fallback = (next + TvChannelCatalog.curatedChannels).firstOrNull()
+            val nextCurrent = if (state.currentTvChannel?.id == channelId) fallback else state.currentTvChannel
+            if (nextCurrent != null) prefs.saveLastTvChannelId(nextCurrent.id)
+            state.copy(
+                customTvChannels = next,
+                currentTvChannel = nextCurrent,
+            )
+        }
+    }
+
+    fun clearCustomTvChannels() {
+        val subChannels = _uiState.value.customTvChannels.filter { it.subscriptionId != null }
+        prefs.saveCustomTvChannels(subChannels)
+        _uiState.update { state ->
+            val fallback = (subChannels + TvChannelCatalog.curatedChannels).firstOrNull()
+            val nextCurrent = if (state.currentTvChannel?.isCustom == true && state.currentTvChannel.subscriptionId == null) {
+                fallback
+            } else {
+                state.currentTvChannel
+            }
+            if (nextCurrent != null) prefs.saveLastTvChannelId(nextCurrent.id)
+            state.copy(
+                customTvChannels = subChannels,
+                currentTvChannel = nextCurrent,
+            )
+        }
+    }
+
+    fun addTvSubscription(
+        name: String,
+        rawUrl: String,
+        refreshIntervalHours: Int = 2,
+        onComplete: ((Boolean, String) -> Unit)? = null,
+    ) {
+        val normalizedUrl = M3uParser.normalizeHttpUrl(rawUrl)
+        if (normalizedUrl == null) {
+            onComplete?.invoke(false, "请输入有效的 http:// 或 https:// 订阅地址")
+            return
+        }
+        val subId = M3uParser.subscriptionIdForUrl(normalizedUrl)
+        val cleanName = name.trim().ifBlank { M3uParser.defaultSubscriptionName(normalizedUrl) }.take(40)
+        val clampedInterval = refreshIntervalHours.coerceIn(0, 168)
+        val existing = _uiState.value.tvSubscriptions.firstOrNull { it.id == subId }
+        val upserted = (existing ?: TvM3uSubscription(
+            id = subId,
+            name = cleanName,
+            url = normalizedUrl,
+        )).copy(
+            name = cleanName,
+            url = normalizedUrl,
+            refreshIntervalHours = clampedInterval,
+            lastError = null,
+        )
+        val nextSubs = listOf(upserted) + _uiState.value.tvSubscriptions.filterNot { it.id == subId }
+        prefs.saveTvSubscriptions(nextSubs)
+        _uiState.update { it.copy(tvSubscriptions = nextSubs) }
+        refreshTvSubscription(subId, onComplete)
+    }
+
+    fun updateTvSubscriptionInterval(subId: String, refreshIntervalHours: Int) {
+        val clamped = refreshIntervalHours.coerceIn(0, 168)
+        val nextSubs = _uiState.value.tvSubscriptions.map { sub ->
+            if (sub.id == subId) sub.copy(refreshIntervalHours = clamped) else sub
+        }
+        prefs.saveTvSubscriptions(nextSubs)
+        _uiState.update { it.copy(tvSubscriptions = nextSubs) }
+    }
+
+    fun deleteTvSubscription(subId: String) {
+        val nextSubs = _uiState.value.tvSubscriptions.filterNot { it.id == subId }
+        val nextChannels = _uiState.value.customTvChannels.filterNot { it.subscriptionId == subId }
+        prefs.saveTvSubscriptions(nextSubs)
+        prefs.saveCustomTvChannels(nextChannels)
+        _uiState.update { state ->
+            val fallback = (nextChannels + TvChannelCatalog.curatedChannels).firstOrNull()
+            val nextCurrent = if (state.currentTvChannel?.subscriptionId == subId) fallback else state.currentTvChannel
+            if (nextCurrent != null) prefs.saveLastTvChannelId(nextCurrent.id)
+            state.copy(
+                tvSubscriptions = nextSubs,
+                customTvChannels = nextChannels,
+                currentTvChannel = nextCurrent,
+            )
+        }
+    }
+
+    fun refreshDueTvSubscriptions() {
+        val now = System.currentTimeMillis()
+        val state = _uiState.value
+        state.tvSubscriptions.forEach { sub ->
+            if (sub.refreshIntervalHours <= 0) return@forEach
+            val intervalMs = sub.refreshIntervalHours * 3_600_000L
+            val isDue = sub.lastUpdatedAt <= 0L || (now - sub.lastUpdatedAt) >= intervalMs
+            if (isDue && sub.id !in state.tvRefreshingSubIds) {
+                refreshTvSubscription(sub.id)
+            }
+        }
+    }
+
+    fun refreshAllTvSubscriptions(onComplete: ((Boolean, String) -> Unit)? = null) {
+        val subs = _uiState.value.tvSubscriptions
+        if (subs.isEmpty()) {
+            onComplete?.invoke(false, "暂无已保存的 M3U 订阅")
+            return
+        }
+        subs.forEach { sub ->
+            refreshTvSubscription(sub.id, if (subs.size == 1) onComplete else null)
+        }
+        if (subs.size > 1) {
+            onComplete?.invoke(true, "正在同步 ${subs.size} 个 M3U 订阅源...")
+        }
+    }
+
+    fun refreshTvSubscription(
+        subId: String,
+        onComplete: ((Boolean, String) -> Unit)? = null,
+    ) {
+        val target = _uiState.value.tvSubscriptions.firstOrNull { it.id == subId } ?: return
+        if (subId in _uiState.value.tvRefreshingSubIds) return
+
+        _uiState.update { it.copy(tvRefreshingSubIds = it.tvRefreshingSubIds + subId) }
+
+        viewModelScope.launch {
+            val result = runCatching {
+                val rawText = fetchRemoteM3uText(target.url)
+                val parsed = M3uParser.parseM3uText(
+                    rawText = rawText,
+                    subscriptionId = target.id,
+                    subscriptionName = target.name,
+                    sourceUrl = target.url,
+                )
+                if (parsed.isEmpty()) {
+                    throw IllegalStateException("未在订阅地址中解析到有效 http(s) 直播流")
+                }
+                parsed
+            }
+
+            result.onSuccess { parsed ->
+                val now = System.currentTimeMillis()
+                _uiState.update { state ->
+                    val manual = state.customTvChannels.filter { it.subscriptionId == null }
+                    val otherSubs = state.customTvChannels.filter {
+                        it.subscriptionId != null && it.subscriptionId != subId
+                    }
+                    val nextChannels = manual + parsed + otherSubs
+                    val nextSubs = state.tvSubscriptions.map { s ->
+                        if (s.id == subId) {
+                            s.copy(
+                                lastUpdatedAt = now,
+                                channelCount = parsed.size,
+                                lastError = null,
+                            )
+                        } else {
+                            s
+                        }
+                    }
+                    val current = state.currentTvChannel
+                    val nextCurrent = if (current?.subscriptionId == subId) {
+                        parsed.firstOrNull { it.id == current.id }
+                            ?: parsed.firstOrNull { it.name == current.name }
+                            ?: parsed.firstOrNull()
+                            ?: (nextChannels + TvChannelCatalog.curatedChannels).firstOrNull()
+                    } else {
+                        current ?: parsed.firstOrNull()
+                    }
+                    prefs.saveCustomTvChannels(nextChannels)
+                    prefs.saveTvSubscriptions(nextSubs)
+                    if (nextCurrent != null) prefs.saveLastTvChannelId(nextCurrent.id)
+                    state.copy(
+                        customTvChannels = nextChannels,
+                        tvSubscriptions = nextSubs,
+                        tvRefreshingSubIds = state.tvRefreshingSubIds - subId,
+                        currentTvChannel = nextCurrent,
+                    )
+                }
+                onComplete?.invoke(true, "已更新「${target.name}」，共 ${parsed.size} 个频道")
+            }.onFailure { err ->
+                val reason = err.message?.take(80).orEmpty().ifBlank { "网络或地址异常" }
+                _uiState.update { state ->
+                    val nextSubs = state.tvSubscriptions.map { s ->
+                        if (s.id == subId) s.copy(lastError = reason) else s
+                    }
+                    prefs.saveTvSubscriptions(nextSubs)
+                    state.copy(
+                        tvSubscriptions = nextSubs,
+                        tvRefreshingSubIds = state.tvRefreshingSubIds - subId,
+                    )
+                }
+                onComplete?.invoke(false, "更新「${target.name}」失败：$reason")
+            }
+        }
+    }
+
+    private suspend fun fetchRemoteM3uText(url: String): String = withContext(Dispatchers.IO) {
+        val request = Request.Builder()
+            .url(url)
+            .header("User-Agent", "XinghaiFM-Android/1.0")
+            .header("Accept", "*/*")
+            .build()
+        tvHttpClient.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) {
+                throw IllegalStateException("服务器返回 HTTP ${response.code}")
+            }
+            val body = response.body ?: throw IllegalStateException("订阅返回内容为空")
+            val contentLength = body.contentLength()
+            if (contentLength > MAX_M3U_DOWNLOAD_BYTES) {
+                throw IllegalStateException("订阅文件超过 5 MB 限制")
+            }
+            val buffer = ByteArray(8192)
+            val output = ByteArrayOutputStream()
+            var total = 0L
+            body.byteStream().use { input ->
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read == -1) break
+                    total += read
+                    if (total > MAX_M3U_DOWNLOAD_BYTES) {
+                        throw IllegalStateException("订阅文件超过 5 MB 限制")
+                    }
+                    output.write(buffer, 0, read)
+                }
+            }
+            output.toString(Charsets.UTF_8.name())
+        }
+    }
+
     override fun onCleared() {
         PlaybackBridge.onNextRequested = null
         PlaybackBridge.onPreviousRequested = null
@@ -2357,5 +2673,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private companion object {
         const val RADIO_PAUSE_STALE_MS = 12_000L
+        const val MAX_M3U_DOWNLOAD_BYTES = 5L * 1024L * 1024L
     }
 }

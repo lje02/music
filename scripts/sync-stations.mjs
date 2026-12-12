@@ -7,7 +7,9 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
 
 const STATIONS_JSON_PATH = path.join(ROOT, 'shared', 'stations.json');
+const TV_JSON_PATH = path.join(ROOT, 'shared', 'tvChannels.json');
 const WEB_TARGET_PATH = path.join(ROOT, 'src', 'data', 'stationSeeds.ts');
+const WEB_TV_TARGET_PATH = path.join(ROOT, 'src', 'data', 'tvChannelSeeds.ts');
 const ANDROID_TARGET_PATH = path.join(
   ROOT,
   'android',
@@ -20,6 +22,19 @@ const ANDROID_TARGET_PATH = path.join(
   'radio',
   'data',
   'StationCatalog.kt'
+);
+const ANDROID_TV_TARGET_PATH = path.join(
+  ROOT,
+  'android',
+  'app',
+  'src',
+  'main',
+  'java',
+  'com',
+  'xinghaifm',
+  'radio',
+  'data',
+  'TvChannelCatalog.kt'
 );
 
 const REGION_TO_KT = {
@@ -230,32 +245,125 @@ function renderKotlinCatalog(stations) {
   return lines.join('\n');
 }
 
+const ALLOWED_TV_CATEGORIES = new Set(['央媒海外', '内地公开', '台湾公共', '新马国际']);
+
+function validateTvChannels(channels) {
+  if (!Array.isArray(channels) || channels.length === 0) {
+    throw new Error('shared/tvChannels.json must be a non-empty array');
+  }
+  const seenIds = new Set();
+  for (const ch of channels) {
+    if (!ch.id || typeof ch.id !== 'string') throw new Error('TV channel missing string id');
+    if (seenIds.has(ch.id)) throw new Error(`Duplicate TV channel id: ${ch.id}`);
+    seenIds.add(ch.id);
+    if (!ch.name || typeof ch.name !== 'string') throw new Error(`TV channel ${ch.id} missing name`);
+    if (!ALLOWED_TV_CATEGORIES.has(ch.category)) {
+      throw new Error(`Invalid TV category "${ch.category}" on ${ch.id}`);
+    }
+    if (!ch.streamUrl || !ch.streamUrl.startsWith('https://')) {
+      throw new Error(`TV channel ${ch.id} streamUrl must use https://`);
+    }
+  }
+}
+
+function renderWebTvTs(channels) {
+  const lines = [
+    '// AUTO-GENERATED from shared/tvChannels.json — run `npm run sync:stations` after editing.',
+    "import type { TvChannel } from '../types/tv.ts';",
+    '',
+    'export const CURATED_TV_CHANNELS: TvChannel[] = [',
+  ];
+  for (const ch of channels) {
+    lines.push('  {');
+    lines.push(`    id: '${escapeTsString(ch.id)}',`);
+    lines.push(`    name: '${escapeTsString(ch.name)}',`);
+    lines.push(`    subtitle: '${escapeTsString(ch.subtitle || '')}',`);
+    lines.push(`    category: '${escapeTsString(ch.category)}',`);
+    lines.push(`    region: '${escapeTsString(ch.region || '')}',`);
+    lines.push(`    language: '${escapeTsString(ch.language || '中文')}',`);
+    if (ch.resolution) lines.push(`    resolution: '${escapeTsString(ch.resolution)}',`);
+    lines.push(`    streamUrl: '${escapeTsString(ch.streamUrl)}',`);
+    lines.push(`    description: '${escapeTsString(ch.description || '')}',`);
+    lines.push('  },');
+  }
+  lines.push('];');
+  lines.push('');
+  return lines.join('\n');
+}
+
+function renderKotlinTvCatalog(channels) {
+  const lines = [
+    '// AUTO-GENERATED from shared/tvChannels.json — run `npm run sync:stations` after editing.',
+    'package com.xinghaifm.radio.data',
+    '',
+    'import com.xinghaifm.radio.model.TvChannel',
+    '',
+    'object TvChannelCatalog {',
+    '    val curatedChannels: List<TvChannel> = listOf(',
+  ];
+  for (const ch of channels) {
+    lines.push('        TvChannel(');
+    lines.push(`            id = "${escapeKtString(ch.id)}",`);
+    lines.push(`            name = "${escapeKtString(ch.name)}",`);
+    lines.push(`            subtitle = "${escapeKtString(ch.subtitle || '')}",`);
+    lines.push(`            category = "${escapeKtString(ch.category)}",`);
+    lines.push(`            region = "${escapeKtString(ch.region || '')}",`);
+    lines.push(`            language = "${escapeKtString(ch.language || '中文')}",`);
+    lines.push(`            resolution = "${escapeKtString(ch.resolution || 'HD')}",`);
+    lines.push(`            streamUrl = "${escapeKtString(ch.streamUrl)}",`);
+    lines.push(`            description = "${escapeKtString(ch.description || '')}",`);
+    lines.push('        ),');
+  }
+  lines.push('    )');
+  lines.push('}');
+  lines.push('');
+  return lines.join('\n');
+}
+
 const isCheckMode = process.argv.includes('--check');
 const stations = JSON.parse(fs.readFileSync(STATIONS_JSON_PATH, 'utf8'));
+const tvChannels = JSON.parse(fs.readFileSync(TV_JSON_PATH, 'utf8'));
 validateStations(stations);
+validateTvChannels(tvChannels);
 
 const expectedWeb = renderWebTs(stations);
 const expectedKotlin = renderKotlinCatalog(stations);
+const expectedWebTv = renderWebTvTs(tvChannels);
+const expectedKotlinTv = renderKotlinTvCatalog(tvChannels);
 
 if (isCheckMode) {
   const actualWeb = fs.existsSync(WEB_TARGET_PATH) ? fs.readFileSync(WEB_TARGET_PATH, 'utf8') : '';
   const actualKotlin = fs.existsSync(ANDROID_TARGET_PATH)
     ? fs.readFileSync(ANDROID_TARGET_PATH, 'utf8')
     : '';
+  const actualWebTv = fs.existsSync(WEB_TV_TARGET_PATH) ? fs.readFileSync(WEB_TV_TARGET_PATH, 'utf8') : '';
+  const actualKotlinTv = fs.existsSync(ANDROID_TV_TARGET_PATH)
+    ? fs.readFileSync(ANDROID_TV_TARGET_PATH, 'utf8')
+    : '';
   const mismatches = [];
   if (actualWeb !== expectedWeb) mismatches.push('src/data/stationSeeds.ts');
   if (actualKotlin !== expectedKotlin) {
     mismatches.push('android/app/src/main/java/com/xinghaifm/radio/data/StationCatalog.kt');
   }
+  if (actualWebTv !== expectedWebTv) mismatches.push('src/data/tvChannelSeeds.ts');
+  if (actualKotlinTv !== expectedKotlinTv) {
+    mismatches.push('android/app/src/main/java/com/xinghaifm/radio/data/TvChannelCatalog.kt');
+  }
   if (mismatches.length > 0) {
     console.error(
-      `Station catalog out of sync with shared/stations.json: ${mismatches.join(', ')}. Run \`npm run sync:stations\`.`
+      `Catalog out of sync: ${mismatches.join(', ')}. Run \`npm run sync:stations\`.`
     );
     process.exit(1);
   }
-  console.log(`Station catalog verified: ${stations.length} stations in 1:1 sync across Web & Android.`);
+  console.log(
+    `Catalog verified: ${stations.length} radio stations and ${tvChannels.length} TV channels in 1:1 sync across Web & Android.`
+  );
 } else {
   fs.writeFileSync(WEB_TARGET_PATH, expectedWeb, 'utf8');
   fs.writeFileSync(ANDROID_TARGET_PATH, expectedKotlin, 'utf8');
-  console.log(`Synced ${stations.length} stations to Web (stationSeeds.ts) and Android (StationCatalog.kt).`);
+  fs.writeFileSync(WEB_TV_TARGET_PATH, expectedWebTv, 'utf8');
+  fs.writeFileSync(ANDROID_TV_TARGET_PATH, expectedKotlinTv, 'utf8');
+  console.log(
+    `Synced ${stations.length} stations and ${tvChannels.length} TV channels to Web and Android.`
+  );
 }

@@ -200,3 +200,28 @@ data class PinnedWebDavFolder(
     val path: String,
     val label: String,
 )
+
+data class TvChannel(
+    val id: String,
+    val name: String,
+    val subtitle: String,
+    val category: String,
+    val region: String,
+    val language: String,
+    val resolution: String = "HD",
+    val streamUrl: String,
+    val description: String = "",
+    val isCustom: Boolean = false,
+    val subscriptionId: String? = null,
+)
+
+data class TvM3uSubscription(
+    val id: String,
+    val name: String,
+    val url: String,
+    val refreshIntervalHours: Int = 2,
+    val lastUpdatedAt: Long = 0L,
+    val channelCount: Int = 0,
+    val lastError: String? = null,
+)
+
