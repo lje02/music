@@ -5,6 +5,7 @@ package com.xinghaifm.radio.player
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.media.audiofx.Equalizer
 import android.media.audiofx.LoudnessEnhancer
 import android.net.ConnectivityManager
@@ -39,6 +40,7 @@ import androidx.media3.session.DefaultMediaNotificationProvider
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import androidx.media3.session.SessionCommand
+import androidx.media3.session.SessionError
 import androidx.media3.session.SessionResult
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
@@ -603,14 +605,22 @@ class RadioPlaybackService : MediaSessionService() {
                 session: MediaSession,
                 controller: MediaSession.ControllerInfo,
             ): MediaSession.ConnectionResult {
-                val sessionCommands = MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS
-                    .buildUpon()
-                    .add(SessionCommand(CMD_UPDATE_DSP, Bundle.EMPTY))
-                    .add(SessionCommand(CMD_UPDATE_VOLUME, Bundle.EMPTY))
-                    .add(SessionCommand(CMD_CANCEL_RADIO_RECOVERY, Bundle.EMPTY))
-                    .add(SessionCommand(CMD_SET_SLEEP_TIMER, Bundle.EMPTY))
-                    .add(SessionCommand(CMD_UPDATE_PAUSE_EXIT, Bundle.EMPTY))
-                    .build()
+                val isSelf = controller.packageName == packageName
+                if (!isSelf && !isTrustedSystemMediaController(controller)) {
+                    return MediaSession.ConnectionResult.reject()
+                }
+                val sessionCommands = if (isSelf) {
+                    MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS
+                        .buildUpon()
+                        .add(SessionCommand(CMD_UPDATE_DSP, Bundle.EMPTY))
+                        .add(SessionCommand(CMD_UPDATE_VOLUME, Bundle.EMPTY))
+                        .add(SessionCommand(CMD_CANCEL_RADIO_RECOVERY, Bundle.EMPTY))
+                        .add(SessionCommand(CMD_SET_SLEEP_TIMER, Bundle.EMPTY))
+                        .add(SessionCommand(CMD_UPDATE_PAUSE_EXIT, Bundle.EMPTY))
+                        .build()
+                } else {
+                    MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS
+                }
                 return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
                     .setAvailableSessionCommands(sessionCommands)
                     .build()
@@ -622,6 +632,9 @@ class RadioPlaybackService : MediaSessionService() {
                 customCommand: SessionCommand,
                 args: Bundle,
             ): ListenableFuture<SessionResult> {
+                if (controller.packageName != packageName) {
+                    return Futures.immediateFuture(SessionResult(SessionError.ERROR_PERMISSION_DENIED))
+                }
                 when (customCommand.customAction) {
                     CMD_UPDATE_DSP -> {
                         applyDspSettings()
@@ -1278,6 +1291,17 @@ class RadioPlaybackService : MediaSessionService() {
         }
     }
 
+    private fun isTrustedSystemMediaController(controller: MediaSession.ControllerInfo): Boolean {
+        if (controller.isTrusted) return true
+        val pkg = controller.packageName
+        if (pkg !in TRUSTED_SYSTEM_MEDIA_PACKAGES) return false
+        return runCatching {
+            val info = packageManager.getApplicationInfo(pkg, 0)
+            (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0 ||
+                (info.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0
+        }.getOrDefault(false)
+    }
+
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? =
         mediaSession
 
@@ -1320,6 +1344,16 @@ class RadioPlaybackService : MediaSessionService() {
         const val EXTRA_SLEEP_MINUTES = "sleep_minutes"
         const val CMD_UPDATE_PAUSE_EXIT = "com.xinghaifm.radio.UPDATE_PAUSE_EXIT"
         const val EXTRA_PAUSE_EXIT_MINUTES = "pause_exit_minutes"
+
+        private val TRUSTED_SYSTEM_MEDIA_PACKAGES = setOf(
+            "android",
+            "com.android.systemui",
+            "com.android.bluetooth",
+            "com.google.android.bluetooth",
+            "com.google.android.projection.gearhead",
+            "com.android.car.media",
+            "com.google.android.car.media",
+        )
 
         private const val RADIO_PRIMARY_FAILOVER_MS = 12_000L
         private const val RADIO_CONNECT_TIMEOUT_MS = 16_000L

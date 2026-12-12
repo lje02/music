@@ -1279,6 +1279,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             ?: activeId?.let { id -> profiles.firstOrNull { it.id == id } }
             ?: return
         if (!matched.hasSavedPassword && matched.username.isBlank()) return
+        if (matched.serverUrl.trim().startsWith("http://", ignoreCase = true) && !matched.allowCleartextHttp) {
+            return
+        }
         val password = secureCreds.getDecryptedPasswordOrNull(matched.id)
         if (password == null) {
             _uiState.update {
@@ -1287,7 +1290,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         if (password.isNotEmpty() || !matched.hasSavedPassword) {
-            WebDavAuthHolder.setCredentials(matched.serverUrl, matched.username, password)
+            WebDavAuthHolder.setCredentials(
+                matched.serverUrl,
+                matched.username,
+                password,
+                matched.allowCleartextHttp,
+            )
         }
     }
 
@@ -2213,6 +2221,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val activeId = secureCreds.getActiveProfileId() ?: return
         val profile = _uiState.value.webdavProfiles.firstOrNull { it.id == activeId } ?: return
         if (!profile.autoConnect || !profile.hasSavedPassword) return
+        if (profile.serverUrl.trim().startsWith("http://", ignoreCase = true) && !profile.allowCleartextHttp) {
+            return
+        }
         val decryptedPass = secureCreds.getDecryptedPasswordOrNull(profile.id)
         if (decryptedPass == null) {
             _uiState.update {
@@ -2229,12 +2240,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             profileName = profile.name,
             saveCredentials = true,
             autoConnect = profile.autoConnect,
+            allowCleartextHttp = profile.allowCleartextHttp,
             initialPath = profile.lastPath,
             existingProfileId = profile.id,
         )
     }
 
     fun connectSavedWebDavProfile(profile: SavedWebDavProfile) {
+        if (profile.serverUrl.trim().startsWith("http://", ignoreCase = true) && !profile.allowCleartextHttp) {
+            _uiState.update {
+                it.copy(
+                    webdavSavedUrl = profile.serverUrl,
+                    webdavSavedPath = profile.basePath,
+                    webdavSavedUser = profile.username,
+                    webdavError = "安全拦截：该配置使用 HTTP 明文协议，请在下方确认开启「允许 HTTP 明文发送凭据」后连接，或改用 https://",
+                )
+            }
+            return
+        }
         val decryptedPass = secureCreds.getDecryptedPasswordOrNull(profile.id)
         if (decryptedPass == null) {
             _uiState.update {
@@ -2250,6 +2273,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             profileName = profile.name,
             saveCredentials = profile.hasSavedPassword,
             autoConnect = profile.autoConnect,
+            allowCleartextHttp = profile.allowCleartextHttp,
             initialPath = profile.lastPath,
             existingProfileId = profile.id,
         )
@@ -2286,19 +2310,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         profileName: String = "",
         saveCredentials: Boolean = true,
         autoConnect: Boolean = true,
+        allowCleartextHttp: Boolean = false,
         initialPath: String = "/",
         existingProfileId: String? = null,
     ) {
         val trimmedUrl = serverUrl.trim()
-        if (!trimmedUrl.startsWith("http://") && !trimmedUrl.startsWith("https://")) {
+        if (!trimmedUrl.startsWith("http://", ignoreCase = true) &&
+            !trimmedUrl.startsWith("https://", ignoreCase = true)
+        ) {
             _uiState.update { it.copy(webdavError = "请输入以 http:// 或 https:// 开头的 WebDAV 地址") }
             return
         }
+        val isCleartextHttp = trimmedUrl.startsWith("http://", ignoreCase = true)
         val cleanBase = basePath.trim().ifBlank { "/" }
         val cleanUser = username.trim()
-        val conn = WebDavConnection(trimmedUrl, cleanBase, cleanUser, password)
+        if (isCleartextHttp && !allowCleartextHttp) {
+            _uiState.update {
+                it.copy(
+                    webdavError = "安全限制：http:// 会明文传输账号密码与音频，建议改用 https://；如确需在可信局域网连接，请开启「允许 HTTP 明文传输凭据」开关",
+                )
+            }
+            return
+        }
+
+        val conn = WebDavConnection(trimmedUrl, cleanBase, cleanUser, password, allowCleartextHttp)
         prefs.saveWebDavProfile(trimmedUrl, cleanBase, cleanUser)
-        WebDavAuthHolder.setCredentials(trimmedUrl, cleanUser, password)
+        WebDavAuthHolder.setCredentials(trimmedUrl, cleanUser, password, allowCleartextHttp)
 
         val profileId = existingProfileId ?: "${trimmedUrl.lowercase()}|$cleanBase|$cleanUser".hashCode().toString()
         val resolvedName = profileName.trim().ifBlank {
@@ -2329,6 +2366,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     savePassword = saveCredentials,
                     autoConnect = autoConnect,
                     lastPath = path,
+                    allowCleartextHttp = allowCleartextHttp,
                 )
                 _uiState.update {
                     val dirTracks = entries.filter { e -> !e.isDirectory }.map { e -> e.toAudioTrack() }

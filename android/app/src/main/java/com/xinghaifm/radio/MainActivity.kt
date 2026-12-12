@@ -316,7 +316,7 @@ private fun XinghaiMainScaffold(
                         onCycleLocalSortOrder = viewModel::setLocalSortOrder,
                         onPlayLocalTrack = { track, queue -> viewModel.playTrack(track, queue) },
                         onPlayRandomLocal = viewModel::playRandomLocalTrack,
-                        onConnect = { url, basePath, user, pass, saveCreds, autoConn ->
+                        onConnect = { url, basePath, user, pass, saveCreds, autoConn, allowCleartext ->
                             viewModel.connectWebDav(
                                 serverUrl = url,
                                 basePath = basePath,
@@ -324,6 +324,7 @@ private fun XinghaiMainScaffold(
                                 password = pass,
                                 saveCredentials = saveCreds,
                                 autoConnect = autoConn,
+                                allowCleartextHttp = allowCleartext,
                             )
                         },
                         onConnectSavedProfile = viewModel::connectSavedWebDavProfile,

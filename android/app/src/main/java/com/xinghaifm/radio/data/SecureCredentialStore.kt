@@ -42,6 +42,7 @@ class SecureCredentialStore(context: Context) {
                             hasSavedPassword = obj.optString("encPass").isNotBlank(),
                             autoConnect = obj.optBoolean("autoConnect", true),
                             lastPath = obj.optString("lastPath", "/").ifBlank { "/" },
+                            allowCleartextHttp = obj.optBoolean("allowCleartextHttp", false),
                         )
                     )
                 }
@@ -87,6 +88,7 @@ class SecureCredentialStore(context: Context) {
         savePassword: Boolean,
         autoConnect: Boolean,
         lastPath: String = "/",
+        allowCleartextHttp: Boolean = false,
     ): List<SavedWebDavProfile> {
         val existingArr = readRawArray(KEY_PROFILES)
         val updatedArr = JSONArray()
@@ -107,6 +109,7 @@ class SecureCredentialStore(context: Context) {
             put("iv", ivStr)
             put("autoConnect", autoConnect)
             put("lastPath", lastPath.ifBlank { "/" })
+            put("allowCleartextHttp", allowCleartextHttp)
         }
 
         updatedArr.put(newObj)

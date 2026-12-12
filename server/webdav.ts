@@ -57,74 +57,221 @@ const AUDIO_EXTENSIONS: Record<string, string> = {
   webm: 'audio/webm',
 };
 
-export function getClientIp(req: Request): string {
-  const ip = req.ip || req.socket.remoteAddress || 'unknown';
-  return ip.replace(/^::ffff:/, '');
+export class PayloadTooLargeError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'PayloadTooLargeError';
+  }
 }
 
-function cleanupExpiredSessions(clientIp?: string): void {
+export class SessionCapacityError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'SessionCapacityError';
+  }
+}
+
+const PRIVATE_IP_BLOCKLIST = new net.BlockList();
+// IPv4 private, loopback, CGNAT, link-local, protocol/documentation/benchmarking, multicast, reserved
+PRIVATE_IP_BLOCKLIST.addSubnet('0.0.0.0', 8, 'ipv4');
+PRIVATE_IP_BLOCKLIST.addSubnet('10.0.0.0', 8, 'ipv4');
+PRIVATE_IP_BLOCKLIST.addSubnet('100.64.0.0', 10, 'ipv4');
+PRIVATE_IP_BLOCKLIST.addSubnet('127.0.0.0', 8, 'ipv4');
+PRIVATE_IP_BLOCKLIST.addSubnet('169.254.0.0', 16, 'ipv4');
+PRIVATE_IP_BLOCKLIST.addSubnet('172.16.0.0', 12, 'ipv4');
+PRIVATE_IP_BLOCKLIST.addSubnet('192.0.0.0', 24, 'ipv4');
+PRIVATE_IP_BLOCKLIST.addSubnet('192.0.2.0', 24, 'ipv4');
+PRIVATE_IP_BLOCKLIST.addSubnet('192.88.99.0', 24, 'ipv4');
+PRIVATE_IP_BLOCKLIST.addSubnet('192.168.0.0', 16, 'ipv4');
+PRIVATE_IP_BLOCKLIST.addSubnet('198.18.0.0', 15, 'ipv4');
+PRIVATE_IP_BLOCKLIST.addSubnet('198.51.100.0', 24, 'ipv4');
+PRIVATE_IP_BLOCKLIST.addSubnet('203.0.113.0', 24, 'ipv4');
+PRIVATE_IP_BLOCKLIST.addSubnet('224.0.0.0', 4, 'ipv4');
+PRIVATE_IP_BLOCKLIST.addSubnet('240.0.0.0', 4, 'ipv4');
+
+// IPv6 unspecified, loopback, IPv4-compatible, NAT64, discard, Teredo, benchmarking, docs, 6to4, ULA, link/site-local, multicast
+PRIVATE_IP_BLOCKLIST.addSubnet('::', 96, 'ipv6'); // covers ::/128, ::1/128, and deprecated ::/96
+PRIVATE_IP_BLOCKLIST.addSubnet('64:ff9b::', 96, 'ipv6'); // NAT64 well-known prefix (RFC 6052)
+PRIVATE_IP_BLOCKLIST.addSubnet('64:ff9b:1::', 48, 'ipv6'); // NAT64 local-use prefix (RFC 8215)
+PRIVATE_IP_BLOCKLIST.addSubnet('100::', 64, 'ipv6'); // Discard-only (RFC 6666)
+PRIVATE_IP_BLOCKLIST.addSubnet('2001::', 32, 'ipv6'); // Teredo tunneling (RFC 4380)
+PRIVATE_IP_BLOCKLIST.addSubnet('2001:2::', 48, 'ipv6'); // Benchmarking (RFC 5180)
+PRIVATE_IP_BLOCKLIST.addSubnet('2001:db8::', 32, 'ipv6'); // Documentation (RFC 3849)
+PRIVATE_IP_BLOCKLIST.addSubnet('2002::', 16, 'ipv6'); // 6to4 tunneling (RFC 3056)
+PRIVATE_IP_BLOCKLIST.addSubnet('fc00::', 7, 'ipv6'); // Unique Local Address (RFC 4193)
+PRIVATE_IP_BLOCKLIST.addSubnet('fe80::', 10, 'ipv6'); // Link-local unicast
+PRIVATE_IP_BLOCKLIST.addSubnet('fec0::', 10, 'ipv6'); // Deprecated site-local
+PRIVATE_IP_BLOCKLIST.addSubnet('ff00::', 8, 'ipv6'); // Multicast
+
+function stripZoneIndex(ip: string): string {
+  const zoneIdx = ip.indexOf('%');
+  return zoneIdx >= 0 ? ip.slice(0, zoneIdx) : ip;
+}
+
+function expandIpv6Hextets(ip: string): number[] | null {
+  const clean = stripZoneIndex(ip.trim().toLowerCase());
+  const doubleColonCount = clean.split('::').length - 1;
+  if (doubleColonCount > 1) return null;
+
+  const parseSide = (side: string): number[] | null => {
+    if (!side) return [];
+    const parts = side.split(':');
+    const out: number[] = [];
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i];
+      if (part.includes('.')) {
+        if (i !== parts.length - 1 || !net.isIPv4(part)) return null;
+        const octets = part.split('.').map((n) => parseInt(n, 10));
+        out.push((octets[0] << 8) | octets[1]);
+        out.push((octets[2] << 8) | octets[3]);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/.test(part)) return null;
+        out.push(parseInt(part, 16));
+      }
+    }
+    return out;
+  };
+
+  if (doubleColonCount === 1) {
+    const [leftRaw, rightRaw] = clean.split('::');
+    const left = parseSide(leftRaw);
+    const right = parseSide(rightRaw);
+    if (!left || !right) return null;
+    const missing = 8 - (left.length + right.length);
+    if (missing < 1) return null;
+    return [...left, ...new Array<number>(missing).fill(0), ...right];
+  }
+
+  const full = parseSide(clean);
+  if (!full || full.length !== 8) return null;
+  return full;
+}
+
+function unwrapIpv4MappedIpv6(hextets: number[]): string | null {
+  const isMapped =
+    hextets[0] === 0 &&
+    hextets[1] === 0 &&
+    hextets[2] === 0 &&
+    hextets[3] === 0 &&
+    hextets[4] === 0 &&
+    hextets[5] === 0xffff;
+  if (!isMapped) return null;
+  const hi = hextets[6];
+  const lo = hextets[7];
+  return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+}
+
+export function normalizeRateLimitKey(rawIp: string): string {
+  const clean = stripZoneIndex((rawIp || '').trim());
+  if (!clean) return 'unknown';
+  if (net.isIPv4(clean)) return clean;
+
+  if (net.isIPv6(clean)) {
+    const hextets = expandIpv6Hextets(clean);
+    if (!hextets) return clean.toLowerCase();
+    const mappedV4 = unwrapIpv4MappedIpv6(hextets);
+    if (mappedV4) return mappedV4;
+    const prefix = hextets
+      .slice(0, 4)
+      .map((h) => h.toString(16))
+      .join(':');
+    return `${prefix}::/64`;
+  }
+
+  return 'unknown';
+}
+
+export function getClientIp(req: Request): string {
+  const raw = req.ip || req.socket.remoteAddress || 'unknown';
+  return normalizeRateLimitKey(raw);
+}
+
+function pruneExpiredSessions(): void {
   const now = Date.now();
   for (const [id, session] of sessions.entries()) {
     if (now - session.lastUsedAt > SESSION_TTL_MS) {
       sessions.delete(id);
     }
   }
+}
 
-  if (clientIp) {
-    const ipSessions = Array.from(sessions.values())
-      .filter((s) => s.clientIp === clientIp)
-      .sort((a, b) => a.lastUsedAt - b.lastUsedAt);
+function ensureSessionCapacity(clientIp: string): void {
+  pruneExpiredSessions();
+  const ipSessions = Array.from(sessions.values())
+    .filter((s) => s.clientIp === clientIp)
+    .sort((a, b) => a.lastUsedAt - b.lastUsedAt);
+
+  // Only recycle the caller's own oldest sessions when they hit MAX_SESSIONS_PER_IP;
+  // never evict other users' live sessions when the global table is full.
+  if (ipSessions.length >= MAX_SESSIONS_PER_IP) {
     while (ipSessions.length >= MAX_SESSIONS_PER_IP) {
       const oldestForIp = ipSessions.shift();
       if (oldestForIp) {
         sessions.delete(oldestForIp.id);
       }
     }
+    return;
   }
 
   if (sessions.size >= MAX_SESSIONS) {
-    const oldest = Array.from(sessions.values()).sort((a, b) => a.lastUsedAt - b.lastUsedAt);
-    const toRemove = sessions.size - MAX_SESSIONS + 1;
-    for (let i = 0; i < toRemove && i < oldest.length; i++) {
-      sessions.delete(oldest[i].id);
-    }
+    throw new SessionCapacityError('服务当前 WebDAV 会话已达上限，请稍后再试');
   }
 }
 
 export function isPrivateIpAddress(ip: string): boolean {
-  if (net.isIPv4(ip)) {
-    const parts = ip.split('.').map((n) => parseInt(n, 10));
-    if (parts.length !== 4 || parts.some(Number.isNaN)) return true;
-    const [a, b] = parts;
-    if (a === 0 || a === 10 || a === 127) return true;
-    if (a === 169 && b === 254) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
-    if (a === 100 && b >= 64 && b <= 127) return true;
-    if (a >= 224) return true;
-    return false;
+  const clean = stripZoneIndex((ip || '').trim());
+  const family = net.isIP(clean);
+  if (family === 4) {
+    return PRIVATE_IP_BLOCKLIST.check(clean, 'ipv4');
   }
-  if (net.isIPv6(ip)) {
-    const lower = ip.toLowerCase();
-    if (
-      lower === '::1' ||
-      lower === '::' ||
-      lower.startsWith('fe80:') ||
-      lower.startsWith('fc') ||
-      lower.startsWith('fd')
-    ) {
-      return true;
+  if (family === 6) {
+    const hextets = expandIpv6Hextets(clean);
+    if (!hextets) return true;
+    const mappedV4 = unwrapIpv4MappedIpv6(hextets);
+    if (mappedV4) {
+      return PRIVATE_IP_BLOCKLIST.check(mappedV4, 'ipv4');
     }
-    if (lower.startsWith('::ffff:')) {
-      const mapped = lower.slice(7);
-      if (net.isIPv4(mapped)) {
-        return isPrivateIpAddress(mapped);
-      }
-      return true;
-    }
-    return false;
+    return PRIVATE_IP_BLOCKLIST.check(clean, 'ipv6');
   }
   return true;
+}
+
+export async function readResponseTextWithLimit(
+  response: Awaited<ReturnType<typeof undiciFetch>>,
+  maxBytes: number,
+  tooLargeMessage: string
+): Promise<string> {
+  const contentLengthHeader = response.headers.get('content-length');
+  if (contentLengthHeader) {
+    const declaredLength = Number(contentLengthHeader);
+    if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+      await response.body?.cancel().catch(() => {});
+      throw new PayloadTooLargeError(tooLargeMessage);
+    }
+  }
+
+  if (!response.body) {
+    return '';
+  }
+
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value) {
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new PayloadTooLargeError(tooLargeMessage);
+      }
+      chunks.push(value);
+    }
+  }
+
+  return Buffer.concat(chunks.map((c) => Buffer.from(c))).toString('utf8');
 }
 
 interface ResolvedEndpoint {
@@ -601,9 +748,16 @@ async function fetchPropfind(session: WebDavSession, virtualPath: string): Promi
       throw new Error(`WebDAV 服务响应异常 (HTTP ${res.status})`);
     }
 
-    const xml = await res.text();
+    const xml = await readResponseTextWithLimit(
+      res,
+      2 * 1024 * 1024,
+      'WebDAV 目录响应体积过大，超出 2 MB 安全限制'
+    );
     return parsePropfindXml(xml, session, normalizeVirtualPath(virtualPath));
   } catch (err) {
+    if (err instanceof PayloadTooLargeError) {
+      throw err;
+    }
     if (err instanceof Error && err.name === 'AbortError') {
       throw new Error('连接 WebDAV 服务器超时，请检查服务器地址是否可公网访问');
     }
@@ -633,7 +787,6 @@ function getSessionFromBearer(req: Request): WebDavSession | null {
 
 export async function handleWebDavConnect(req: Request, res: Response): Promise<void> {
   const clientIp = getClientIp(req);
-  cleanupExpiredSessions(clientIp);
   const body = req.body as Record<string, unknown> | undefined;
   const serverUrlRaw = typeof body?.serverUrl === 'string' ? body.serverUrl : '';
   const basePathRaw = typeof body?.basePath === 'string' ? body.basePath : '/';
@@ -646,6 +799,7 @@ export async function handleWebDavConnect(req: Request, res: Response): Promise<
   }
 
   try {
+    ensureSessionCapacity(clientIp);
     const { parsedUrl } = await validateAndResolveRemoteUrl(serverUrlRaw);
     const normalizedBase = normalizeVirtualPath(basePathRaw);
     const serverBaseUrl = `${parsedUrl.origin}${parsedUrl.pathname.replace(/\/+$/, '')}`;
@@ -667,6 +821,7 @@ export async function handleWebDavConnect(req: Request, res: Response): Promise<
     };
 
     const entries = await fetchPropfind(tempSession, '/');
+    ensureSessionCapacity(clientIp);
     sessions.set(tempSession.id, tempSession);
 
     res.json({
@@ -679,6 +834,14 @@ export async function handleWebDavConnect(req: Request, res: Response): Promise<
       entries,
     });
   } catch (err) {
+    if (err instanceof SessionCapacityError) {
+      res.status(503).json({ error: err.message });
+      return;
+    }
+    if (err instanceof PayloadTooLargeError) {
+      res.status(502).json({ error: err.message });
+      return;
+    }
     const msg = err instanceof Error ? err.message : '连接 WebDAV 失败';
     res.status(400).json({ error: msg });
   }
@@ -774,11 +937,28 @@ export async function handleWebDavStream(req: Request, res: Response): Promise<v
   res.setTimeout(0);
   const controller = new AbortController();
   const connectTimer = setTimeout(() => controller.abort(), 15000);
+  let idleTimer: ReturnType<typeof setTimeout> | null = null;
   let nodeStream: Readable | null = null;
   let closeAgent: (() => void) | null = null;
 
+  const clearIdleTimer = () => {
+    if (idleTimer !== null) {
+      clearTimeout(idleTimer);
+      idleTimer = null;
+    }
+  };
+
+  const resetIdleTimer = () => {
+    clearIdleTimer();
+    idleTimer = setTimeout(() => {
+      controller.abort();
+      nodeStream?.destroy(new Error('WebDAV stream idle timeout'));
+    }, 45000);
+  };
+
   const cleanup = () => {
     clearTimeout(connectTimer);
+    clearIdleTimer();
     controller.abort();
     nodeStream?.destroy();
     closeAgent?.();
@@ -788,6 +968,7 @@ export async function handleWebDavStream(req: Request, res: Response): Promise<v
     if (!res.writableEnded) {
       cleanup();
     } else {
+      clearIdleTimer();
       closeAgent?.();
     }
   });
@@ -860,20 +1041,30 @@ export async function handleWebDavStream(req: Request, res: Response): Promise<v
       return;
     }
 
+    res.socket?.setKeepAlive(true, 15000);
     nodeStream = Readable.fromWeb(
       upstream.body as unknown as import('stream/web').ReadableStream
     );
+    resetIdleTimer();
+    nodeStream.on('data', resetIdleTimer);
     nodeStream.on('error', () => {
+      clearIdleTimer();
       closeAgent?.();
       if (!res.headersSent) res.status(502).end();
       else res.end();
     });
+    nodeStream.on('close', () => {
+      clearIdleTimer();
+      closeAgent?.();
+    });
     nodeStream.on('end', () => {
+      clearIdleTimer();
       closeAgent?.();
     });
     nodeStream.pipe(res);
   } catch {
     clearTimeout(connectTimer);
+    clearIdleTimer();
     closeAgent?.();
     if (!res.headersSent) {
       res.status(504).json({ error: 'WebDAV 音频流连接超时' });

@@ -182,6 +182,7 @@ data class WebDavConnection(
     val basePath: String,
     val username: String,
     val password: String,
+    val allowCleartextHttp: Boolean = false,
 )
 
 data class SavedWebDavProfile(
@@ -193,6 +194,7 @@ data class SavedWebDavProfile(
     val hasSavedPassword: Boolean = false,
     val autoConnect: Boolean = true,
     val lastPath: String = "/",
+    val allowCleartextHttp: Boolean = false,
 )
 
 data class PinnedWebDavFolder(

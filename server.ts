@@ -15,13 +15,21 @@ import {
   handleWebDavStream,
   handleWebDavStreamToken,
   isPrivateIpAddress,
+  PayloadTooLargeError,
+  readResponseTextWithLimit,
 } from './server/webdav.ts';
 import { CURATED_STATIONS } from './src/data/stationSeeds.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const PORT = Number(process.env.PORT) || (process.env.NODE_ENV === 'production' ? 8000 : 3000);
+const isTsxRuntime = process.execArgv.some((arg) => arg.includes('tsx'));
+const isDevMode =
+  process.env.NODE_ENV === 'development' ||
+  (process.env.NODE_ENV !== 'production' &&
+    (isTsxRuntime || process.env.npm_lifecycle_event === 'dev'));
+
+const PORT = Number(process.env.PORT) || (isDevMode ? 3000 : 8000);
 
 function normalizeHttpOrigin(raw?: string): string | null {
   if (!raw) return null;
@@ -532,14 +540,33 @@ async function createServer() {
     res.setTimeout(0);
     const controller = new AbortController();
     const connectTimer = setTimeout(() => controller.abort(), 15000);
+    let idleTimer: ReturnType<typeof setTimeout> | null = null;
     let nodeStream: Readable | null = null;
     let closeAgent: (() => void) | null = null;
+
+    const clearIdleTimer = () => {
+      if (idleTimer !== null) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+    };
+
+    const resetIdleTimer = () => {
+      clearIdleTimer();
+      idleTimer = setTimeout(() => {
+        controller.abort();
+        nodeStream?.destroy(new Error('HLS upstream idle timeout'));
+      }, 30000);
+    };
 
     res.on('close', () => {
       if (!res.writableEnded) {
         clearTimeout(connectTimer);
+        clearIdleTimer();
         controller.abort();
         nodeStream?.destroy();
+      } else {
+        clearIdleTimer();
       }
       closeAgent?.();
     });
@@ -601,13 +628,13 @@ async function createServer() {
       }
 
       if (isPlaylist) {
-        const text = await upstream.text();
+        const text = await readResponseTextWithLimit(
+          upstream,
+          2 * 1024 * 1024,
+          'Playlist too large'
+        );
         clearTimeout(connectTimer);
         closeAgent();
-        if (text.length > 2 * 1024 * 1024) {
-          res.status(502).json({ error: 'Playlist too large' });
-          return;
-        }
         const rewritten = rewriteHlsPlaylist(text, station.id, finalUrl);
         res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
         res.setHeader('Cache-Control', 'no-cache, no-store');
@@ -626,21 +653,35 @@ async function createServer() {
       res.setHeader('Cache-Control', 'no-cache, no-store');
       res.setHeader('X-Accel-Buffering', 'no');
 
+      res.socket?.setKeepAlive(true, 15000);
       nodeStream = Readable.fromWeb(upstream.body as unknown as import('stream/web').ReadableStream);
+      resetIdleTimer();
+      nodeStream.on('data', resetIdleTimer);
       nodeStream.on('error', () => {
+        clearIdleTimer();
         closeAgent?.();
         if (!res.headersSent) res.status(502).end();
         else res.end();
       });
+      nodeStream.on('close', () => {
+        clearIdleTimer();
+        closeAgent?.();
+      });
       nodeStream.on('end', () => {
+        clearIdleTimer();
         closeAgent?.();
       });
       nodeStream.pipe(res);
-    } catch {
+    } catch (err) {
       clearTimeout(connectTimer);
+      clearIdleTimer();
       closeAgent?.();
       if (!res.headersSent) {
-        res.status(504).json({ error: 'HLS stream connection timed out or unavailable' });
+        if (err instanceof PayloadTooLargeError) {
+          res.status(502).json({ error: err.message });
+        } else {
+          res.status(504).json({ error: 'HLS stream connection timed out or unavailable' });
+        }
       }
     }
   };
@@ -650,11 +691,15 @@ async function createServer() {
 
   const m3uFetchLimiter = createRateLimiter({
     windowMs: 60_000,
-    max: 24,
+    max: 12,
     message: 'M3U 订阅拉取过于频繁，请稍后再试',
   });
+  const m3uConcurrencyGuard = limitConcurrentConnections(
+    3,
+    '当前 M3U 订阅拉取并发已达上限，请稍后再试'
+  );
 
-  app.post('/api/tv/fetch-m3u', m3uFetchLimiter, async (req, res) => {
+  app.post('/api/tv/fetch-m3u', m3uFetchLimiter, m3uConcurrencyGuard, async (req, res) => {
     const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
     if (!rawUrl || !isSafePublicUrl(rawUrl)) {
       res.status(400).json({ error: '请输入有效的公开 http:// 或 https:// 订阅地址' });
@@ -662,7 +707,7 @@ async function createServer() {
     }
 
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 12_000);
+    const timer = setTimeout(() => controller.abort(), 10_000);
     let closeAgent: (() => void) | null = null;
     try {
       const result = await fetchWithPinnedSsrf(rawUrl, {
@@ -670,10 +715,11 @@ async function createServer() {
         signal: controller.signal,
         headers: {
           'User-Agent': 'XinghaiFM/1.0',
-          Accept: '*/*',
+          Accept: 'application/vnd.apple.mpegurl, application/x-mpegurl, audio/mpegurl, text/plain, */*',
         },
         label: 'M3U 订阅源',
-        maxRedirects: 5,
+        maxRedirects: 4,
+        stripAuthOnCrossOrigin: true,
       });
       closeAgent = result.closeAgent;
       const upstream = result.response;
@@ -683,40 +729,53 @@ async function createServer() {
         return;
       }
 
-      const contentLengthHeader = upstream.headers.get('content-length');
-      if (contentLengthHeader && Number(contentLengthHeader) > 3 * 1024 * 1024) {
+      const contentType = (upstream.headers.get('content-type') || '').toLowerCase();
+      if (
+        contentType &&
+        !contentType.includes('text/') &&
+        !contentType.includes('mpegurl') &&
+        !contentType.includes('m3u') &&
+        !contentType.includes('octet-stream')
+      ) {
         await upstream.body.cancel().catch(() => {});
-        res.status(413).json({ error: 'M3U 订阅文件超过 3 MB 大小限制' });
+        res.status(415).json({ error: '目标地址返回的不是 M3U 文本或播放列表格式' });
         return;
       }
 
-      const reader = upstream.body.getReader();
-      const chunks: Uint8Array[] = [];
-      let totalBytes = 0;
-      const maxBytes = 3 * 1024 * 1024;
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (value) {
-          totalBytes += value.byteLength;
-          if (totalBytes > maxBytes) {
-            await reader.cancel().catch(() => {});
-            res.status(413).json({ error: 'M3U 订阅文件超过 3 MB 大小限制' });
-            return;
-          }
-          chunks.push(value);
-        }
+      const maxBytes = 1536 * 1024; // 1.5 MB
+      const text = await readResponseTextWithLimit(
+        upstream,
+        maxBytes,
+        'M3U 订阅文件超过 1.5 MB 大小限制'
+      );
+
+      const headSample = text.slice(0, 512).trimStart().toLowerCase();
+      if (headSample.startsWith('<!doctype html') || headSample.startsWith('<html')) {
+        res.status(422).json({ error: '目标地址返回了网页内容而非 M3U 播放列表' });
+        return;
       }
 
-      const merged = Buffer.concat(chunks.map((c) => Buffer.from(c)));
+      const looksLikeM3uOrLinks =
+        /#EXTM3U/i.test(text) ||
+        /#EXTINF/i.test(text) ||
+        /^https?:\/\/\S+/im.test(text);
+      if (!looksLikeM3uOrLinks) {
+        res.status(422).json({ error: '未在响应中识别到有效的 M3U 频道内容' });
+        return;
+      }
+
       res.setHeader('Cache-Control', 'no-store');
       res.json({
-        text: merged.toString('utf8'),
+        text,
         finalUrl: result.finalUrl,
         fetchedAt: Date.now(),
       });
-    } catch {
-      res.status(504).json({ error: '拉取 M3U 订阅超时或地址不可达' });
+    } catch (err) {
+      if (err instanceof PayloadTooLargeError) {
+        res.status(413).json({ error: err.message });
+      } else {
+        res.status(504).json({ error: '拉取 M3U 订阅超时或地址不可达' });
+      }
     } finally {
       clearTimeout(timer);
       closeAgent?.();
@@ -730,7 +789,7 @@ async function createServer() {
   httpServer.keepAliveTimeout = 65_000;
   httpServer.headersTimeout = 66_000;
 
-  if (process.env.NODE_ENV !== 'production') {
+  if (isDevMode) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: {

@@ -29,8 +29,23 @@ object WebDavAuthHolder {
     @Volatile
     private var activeCredentialHeader: String? = null
 
-    fun setCredentials(serverUrl: String, username: String, password: String) {
-        activeOrigin = extractOrigin(serverUrl)
+    @Volatile
+    private var activeAllowCleartextHttp: Boolean = false
+
+    fun setCredentials(
+        serverUrl: String,
+        username: String,
+        password: String,
+        allowCleartextHttp: Boolean = false,
+    ) {
+        val origin = extractOrigin(serverUrl)
+        val isCleartext = origin?.startsWith("http://") == true
+        if (origin == null || (isCleartext && !allowCleartextHttp)) {
+            clear()
+            return
+        }
+        activeOrigin = origin
+        activeAllowCleartextHttp = allowCleartextHttp
         activeCredentialHeader = if (username.isNotBlank() || password.isNotBlank()) {
             Credentials.basic(username, password, StandardCharsets.UTF_8)
         } else {
@@ -41,12 +56,15 @@ object WebDavAuthHolder {
     fun clear() {
         activeOrigin = null
         activeCredentialHeader = null
+        activeAllowCleartextHttp = false
     }
 
     fun authHeaderForUrl(url: String): String? {
         val origin = activeOrigin ?: return null
         val cred = activeCredentialHeader ?: return null
-        return if (extractOrigin(url) == origin) cred else null
+        val targetOrigin = extractOrigin(url) ?: return null
+        if (targetOrigin.startsWith("http://") && !activeAllowCleartextHttp) return null
+        return if (targetOrigin == origin) cred else null
     }
 
     private fun extractOrigin(rawUrl: String): String? = try {
@@ -66,7 +84,7 @@ class WebDavClient {
         .readTimeout(20, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .followRedirects(true)
-        .followSslRedirects(true)
+        .followSslRedirects(false)
         .build()
 
     private val audioExtensions = setOf(
@@ -147,6 +165,15 @@ class WebDavClient {
               </D:prop>
             </D:propfind>
         """.trimIndent().toRequestBody("application/xml; charset=utf-8".toMediaType())
+
+        val targetScheme = try {
+            URI(targetUrl).scheme?.lowercase()
+        } catch (_: Exception) {
+            null
+        }
+        if (targetScheme == "http" && !connection.allowCleartextHttp) {
+            error("安全限制：未授权允许 HTTP 明文传输，拒绝通过 http:// 发送 WebDAV 请求与凭据")
+        }
 
         var lastError: Exception? = null
         for (attempt in 0..2) {

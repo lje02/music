@@ -1,5 +1,8 @@
 name: Web CI & Station Verification
 
+permissions:
+  contents: read
+
 on:
   push:
     branches: ["main", "master"]
@@ -10,6 +13,7 @@ on:
       - "shared/**"
       - "scripts/**"
       - "package.json"
+      - "bun.lock"
       - "tsconfig.json"
       - "vite.config.ts"
       - "Dockerfile"
@@ -31,16 +35,21 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Node.js
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
           package-manager-cache: false
 
-      - name: Install dependencies
-        run: npm install --legacy-peer-deps --no-audit --no-fund
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.4.5"
+
+      - name: Install locked dependencies
+        run: bun install --frozen-lockfile
 
       - name: Verify station catalog 1:1 sync
         run: npm run sync:stations -- --check
@@ -51,7 +60,7 @@ jobs:
       - name: Build Web PWA & bundle server
         run: |
           npm run build
-          npx esbuild server.ts --bundle --platform=node --format=esm --packages=external --outfile=server.mjs
+          ./node_modules/.bin/esbuild server.ts --bundle --platform=node --format=esm --packages=external --outfile=server.mjs
 
       - name: Probe live streams (scheduled or manual)
         if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.probe_streams)

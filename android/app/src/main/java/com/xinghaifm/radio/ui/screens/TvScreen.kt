@@ -4,6 +4,7 @@ package com.xinghaifm.radio.ui.screens
 
 import android.net.Uri
 import android.view.TextureView
+import android.view.WindowManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -72,6 +73,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -81,6 +83,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -199,7 +202,18 @@ fun TvTabScreen(
         ExoPlayer.Builder(context)
             .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
             .setAudioAttributes(audioAttrs, true)
+            .setWakeMode(C.WAKE_MODE_NETWORK)
             .build()
+    }
+
+    val inlineView = LocalView.current
+    val keepScreenAwake = playStatus == TvPlayStatus.PLAYING || playStatus == TvPlayStatus.BUFFERING
+    DisposableEffect(inlineView, keepScreenAwake, isFullscreen) {
+        val holdInlineWake = keepScreenAwake && !isFullscreen
+        inlineView.keepScreenOn = holdInlineWake
+        onDispose {
+            inlineView.keepScreenOn = false
+        }
     }
 
     DisposableEffect(exoPlayer) {
@@ -1020,6 +1034,20 @@ fun TvTabScreen(
             onDismissRequest = { isFullscreen = false },
             properties = DialogProperties(usePlatformDefaultWidth = false),
         ) {
+            val dialogView = LocalView.current
+            DisposableEffect(dialogView, keepScreenAwake) {
+                dialogView.keepScreenOn = keepScreenAwake
+                val dialogWindow = (dialogView.parent as? DialogWindowProvider)?.window
+                if (keepScreenAwake) {
+                    dialogWindow?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                } else {
+                    dialogWindow?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                }
+                onDispose {
+                    dialogView.keepScreenOn = false
+                    dialogWindow?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                }
+            }
             Box(
                 modifier = Modifier
                     .fillMaxSize()
