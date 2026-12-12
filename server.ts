@@ -742,11 +742,11 @@ async function createServer() {
         return;
       }
 
-      const maxBytes = 1536 * 1024; // 1.5 MB
+      const maxBytes = 3 * 1024 * 1024; // 3 MB
       const text = await readResponseTextWithLimit(
         upstream,
         maxBytes,
-        'M3U 订阅文件超过 1.5 MB 大小限制'
+        'M3U 订阅文件超过 3 MB 大小限制'
       );
 
       const headSample = text.slice(0, 512).trimStart().toLowerCase();
