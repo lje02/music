@@ -750,8 +750,8 @@ async function fetchPropfind(session: WebDavSession, virtualPath: string): Promi
 
     const xml = await readResponseTextWithLimit(
       res,
-      2 * 1024 * 1024,
-      'WebDAV 目录响应体积过大，超出 2 MB 安全限制'
+      8 * 1024 * 1024,
+      'WebDAV 目录响应体积过大，超出 8 MB 安全限制（请将该目录拆分为子文件夹）'
     );
     return parsePropfindXml(xml, session, normalizeVirtualPath(virtualPath));
   } catch (err) {
