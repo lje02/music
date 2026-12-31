@@ -13,6 +13,11 @@
 2. 打开仓库页面的 **Actions → Build Android APK**（每次修改 `android/` 自动触发，也可点击 **Run workflow** 手动触发）。
 3. 构建完成后，在底部 **Artifacts** 中下载 `xinghai-fm-release-apk` 解压即可得到可直接安装的 `app-release.apk`。
 
+#### 自动发布到 GitHub Releases（推荐，生成公开永久下载链接）
+- **方式 A（推送版本标签）**：先更新 `android/app/build.gradle.kts` 中的 `versionCode` 和 `versionName`，提交后推送对应标签（例如 `git tag v1.3.3 && git push origin v1.3.3`），Actions 会自动打包并将 `xinghai-fm-v1.3.3.apk`（含 SHA-256 校验值与更新说明）发布到 **Releases**；带 `-alpha` / `-beta` / `-rc` / `-pre` 的标签会自动标记为 Pre-release。
+- **方式 B（网页手动触发）**：在 **Actions → Build Android APK → Run workflow** 中勾选 **Publish release APK to GitHub Releases**（`release_tag` 留空则自动使用 `v<versionName>`）。
+- 如仓库启用了默认只读工作流权限，可在 **Settings → Actions → General → Workflow permissions** 确认允许 Actions 创建 Release（工作流内已声明 `contents: write`）。
+
 #### 配置固定签名（支持新版直接覆盖安装、无需卸载）
 在 GitHub 仓库 **Settings → Secrets and variables → Actions** 中添加以下 4 个 Secrets：
 - `ANDROID_KEYSTORE_BASE64`：`.jks` 签名文件的 Base64 编码字符串

@@ -6,6 +6,7 @@ permissions:
 on:
   push:
     branches: ["main", "master"]
+    tags: ["v*"]
     paths:
       - "android/**"
       - "shared/stations.json"
@@ -13,10 +14,22 @@ on:
       - "scripts/sync-stations.mjs"
       - ".github/workflows/android-apk.yml"
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publish release APK to GitHub Releases"
+        type: boolean
+        default: false
+      release_tag:
+        description: "Release tag (optional; defaults to v<versionName>)"
+        type: string
+        required: false
+        default: ""
 
 jobs:
   build-apk:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -94,3 +107,78 @@ jobs:
           name: xinghai-fm-debug-apk
           path: android/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          VERSION_NAME="$(sed -nE 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' android/app/build.gradle.kts | head -n1)"
+          VERSION_CODE="$(sed -nE 's/^[[:space:]]*versionCode[[:space:]]*=[[:space:]]*([0-9]+).*/\1/p' android/app/build.gradle.kts | head -n1)"
+          if [ -z "$VERSION_NAME" ] || [ -z "$VERSION_CODE" ]; then
+            echo "::error::Failed to parse versionName/versionCode from android/app/build.gradle.kts."
+            exit 1
+          fi
+
+          if [ "$EVENT_NAME" = "push" ]; then
+            TAG="$REF_NAME"
+          elif [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="v${VERSION_NAME}"
+          fi
+
+          case "$TAG" in
+            *[[:space:]]*)
+              echo "::error::Release tag must not contain whitespace: '$TAG'"
+              exit 1
+              ;;
+          esac
+
+          if [ "${TAG#v}" != "$VERSION_NAME" ]; then
+            echo "::warning::Release tag '$TAG' does not match Android versionName '$VERSION_NAME'."
+          fi
+
+          SRC_APK="$(find android/app/build/outputs/apk/release -maxdepth 1 -type f -name '*.apk' ! -name '*-unsigned.apk' | head -n1)"
+          if [ -z "$SRC_APK" ] || [ ! -f "$SRC_APK" ]; then
+            echo "::error::No signed release APK found in android/app/build/outputs/apk/release."
+            exit 1
+          fi
+
+          RELEASE_APK="${{ runner.temp }}/xinghai-fm-${TAG}.apk"
+          cp "$SRC_APK" "$RELEASE_APK"
+          APK_SHA256="$(sha256sum "$RELEASE_APK" | awk '{print $1}')"
+
+          NOTES="$(printf '**版本**: `%s` (`versionCode: %s`)\n**安装包**: `%s`\n**SHA-256**: `%s`\n' "$VERSION_NAME" "$VERSION_CODE" "$(basename "$RELEASE_APK")" "$APK_SHA256")"
+
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release '$TAG' already exists; updating APK asset."
+            gh release upload "$TAG" "$RELEASE_APK" --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            EXTRA_ARGS=()
+            if [ "$EVENT_NAME" = "push" ]; then
+              EXTRA_ARGS+=(--verify-tag)
+            else
+              EXTRA_ARGS+=(--target "$COMMIT_SHA")
+            fi
+            case "$TAG" in
+              *-alpha*|*-beta*|*-rc*|*-pre*)
+                EXTRA_ARGS+=(--prerelease)
+                ;;
+              *)
+                EXTRA_ARGS+=(--latest)
+                ;;
+            esac
+            gh release create "$TAG" "$RELEASE_APK" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "星海FM ${TAG}" \
+              --notes "$NOTES" \
+              --generate-notes \
+              "${EXTRA_ARGS[@]}"
+          fi
